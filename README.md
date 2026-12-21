@@ -219,7 +219,8 @@
   *__Flash Size / Partition__: `8MB` / `default_8MB`*
 
 ```powershell
-"C:\Users\weslyng\AppData\Local\Programs\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe" --config-file "C:\Users\weslyng\.arduinoIDE\arduino-cli.yaml" compile --fqbn esp32:esp32:m5stack_cardputer:USBMode=hwcdc,CDCOnBoot=cdc,FlashSize=8M,PartitionScheme=default_8MB --output-dir "C:\Users\weslyng\.gemini\antigravity\scratch\cardputer_LiveArranger\build" "C:\Users\weslyng\.gemini\antigravity\scratch\cardputer_LiveArranger"
+# 於專案根目錄執行 / Run in the project root folder
+arduino-cli compile --fqbn esp32:esp32:m5stack_cardputer:USBMode=hwcdc,CDCOnBoot=cdc,FlashSize=8M,PartitionScheme=default_8MB --output-dir build .
 ```
 
 ---
