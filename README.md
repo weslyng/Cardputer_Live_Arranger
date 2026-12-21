@@ -1,5 +1,5 @@
-# Cardputer Live Arranger v1.5.2 (初代 Cardputer + SAM2695 + MicroFreak + SMK-37 Pro)
-# Cardputer Live Arranger v1.5.2 (Original Cardputer + SAM2695 + MicroFreak + SMK-37 Pro)
+# Cardputer Live Arranger v1.5.2 (初代 Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
+# Cardputer Live Arranger v1.5.2 (Original Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
 
 專為 **初代 M5Stack Cardputer (v1.0 / v1.1)** 設計的獨立 Live 伴奏工作站，採用 **Yamaha Genos2 段落狀態機＋FreeRTOS 高優先排程引擎**，無需電腦即可透過 **M5Stack Unit MIDI (U187 / SAM2695)** 同時驅動多軌伴奏音源與 **Arturia MicroFreak**，並透過 **BLE-MIDI（預設）或 USB-MIDI Host** 連接原廠韌體的 **M-VAVE SMK-37 Pro** 進行現場演奏。
 *A standalone live accompaniment workstation designed for the **original M5Stack Cardputer (v1.0 / v1.1)**. It uses a **Yamaha Genos2-style section state machine + high-priority FreeRTOS scheduling engine** to drive multi-track backing sounds via the **M5Stack Unit MIDI (U187 / SAM2695)** and the **Arturia MicroFreak** at the same time — no computer needed — and connects to an **M-VAVE SMK-37 Pro** (stock firmware) over **BLE-MIDI (default) or USB-MIDI Host** for live performance.*
