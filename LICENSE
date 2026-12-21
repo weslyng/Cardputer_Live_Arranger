@@ -1,0 +1,42 @@
+Cardputer Live Arranger — 非商業使用授權條款 / Non-Commercial License
+Copyright (c) 2026 weslyng (weslyng@gmail.com). All rights reserved.
+
+1. 非商業使用授權 / Non-Commercial Use
+   在遵守本條款的前提下，任何人皆可免費使用、複製、修改、合併及散布本軟體（含原始碼與韌體 .bin），
+   但僅限「非商業用途」，例如：個人學習、自娛、研究、教學、非營利演出與非營利社群分享。
+   Subject to these terms, anyone may use, copy, modify, merge and distribute this software
+   (including source code and firmware .bin) free of charge, for NON-COMMERCIAL purposes only,
+   such as personal study, hobby, research, teaching, non-profit performances and non-profit sharing.
+
+2. 商業使用須經作者書面同意 / Commercial Use Requires Written Permission
+   任何商業用途，須事先取得作者書面同意（電子郵件亦可），包括但不限於：
+   販售本軟體或其衍生作品、將其預載於販售的硬體或套件、作為付費服務或付費課程的一部分、
+   或於公司／組織內用於營利目的。
+   Any commercial use requires prior written permission from the author (email is acceptable),
+   including but not limited to: selling this software or derivative works, preloading it on
+   hardware or kits for sale, using it as part of a paid service or paid course, or using it for
+   profit within a company or organisation.
+   聯絡 / Contact: weslyng@gmail.com
+
+3. 署名與保留聲明 / Attribution
+   散布本軟體或其衍生作品時，須保留上述版權聲明與本授權條款全文，並註明原作者及原始專案網址：
+   https://github.com/weslyng/Cardputer_Live_Arranger
+   Any distribution of this software or derivative works must keep the above copyright notice and
+   this license in full, and credit the original author and project URL above.
+
+4. 衍生作品 / Derivative Works
+   衍生作品須沿用相同的非商業授權條款。
+   Derivative works must be distributed under these same non-commercial terms.
+
+5. 第三方元件 / Third-Party Components
+   本軟體使用的第三方函式庫（如 M5Cardputer、M5Unified、ESP32 Arduino Core 等）各自依其原始授權條款授權，
+   不受本條款限制。
+   Third-party libraries used by this software (e.g. M5Cardputer, M5Unified, ESP32 Arduino Core)
+   remain under their own licenses and are not covered by these terms.
+
+6. 免責聲明 / Disclaimer
+   本軟體依「現狀」提供，不附帶任何明示或默示保證。作者不對因使用本軟體而造成的任何損害
+   （包括設備損壞或演出中斷）負責。
+   THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED. THE AUTHOR
+   SHALL NOT BE LIABLE FOR ANY DAMAGES (INCLUDING EQUIPMENT DAMAGE OR PERFORMANCE INTERRUPTION)
+   ARISING FROM THE USE OF THIS SOFTWARE.

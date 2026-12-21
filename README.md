@@ -221,3 +221,17 @@
 ```powershell
 "C:\Users\weslyng\AppData\Local\Programs\Arduino IDE\resources\app\lib\backend\resources\arduino-cli.exe" --config-file "C:\Users\weslyng\.arduinoIDE\arduino-cli.yaml" compile --fqbn esp32:esp32:m5stack_cardputer:USBMode=hwcdc,CDCOnBoot=cdc,FlashSize=8M,PartitionScheme=default_8MB --output-dir "C:\Users\weslyng\.gemini\antigravity\scratch\cardputer_LiveArranger\build" "C:\Users\weslyng\.gemini\antigravity\scratch\cardputer_LiveArranger"
 ```
+
+---
+
+## 6. 授權條款 (License)
+## 6. License
+
+- 本專案採用 **非商業使用授權**：個人、學習、研究與非營利用途可免費使用、修改與分享（須保留署名）。
+  *This project uses a __non-commercial license__: free to use, modify and share for personal, educational, research and non-profit purposes (attribution required).*
+- **任何商業用途須事先取得作者書面同意**，聯絡：weslyng@gmail.com
+  *__Any commercial use requires prior written permission from the author__. Contact: weslyng@gmail.com*
+- 完整條款請見 [LICENSE](LICENSE)。
+  *See [LICENSE](LICENSE) for the full terms.*
+
+Copyright (c) 2026 weslyng. All rights reserved.
