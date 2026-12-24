@@ -58,7 +58,7 @@
 // ============================================================================
 namespace arr {
 
-constexpr const char* FW_VERSION = "v1.5.2";
+constexpr const char* FW_VERSION = "v1.5.3";
 
 // 初代 Cardputer SD 卡 SPI 腳位（嚴禁觸碰 Adv 專用 GPIO 5 / GPIO 11）
 constexpr int SD_SCK_PIN  = 40;
@@ -337,12 +337,28 @@ inline void formatMidiNoteName(uint8_t note, char* out, size_t len) {
     snprintf(out, len, "%s%d", notePcName(note % 12u), oct);
 }
 
-inline void formatChordName(uint8_t rootPc, uint8_t qual, int8_t transpose, char* out, size_t len) {
+inline int8_t getSlashBassPc(const QuarterCell& qc) {
+    if (qc.bassNote == 0) return -1;
+    uint8_t bPc = qc.bassNote % 12u;
+    return (bPc != (qc.rootPc % 12u)) ? static_cast<int8_t>(bPc) : -1;
+}
+
+inline bool isSameChordCell(const QuarterCell& a, const QuarterCell& b) {
+    return a.rootPc == b.rootPc && a.qual == b.qual && getSlashBassPc(a) == getSlashBassPc(b);
+}
+
+inline void formatChordName(uint8_t rootPc, uint8_t qual, int8_t transpose, char* out, size_t len, int8_t slashBassPc = -1) {
     static const char* const SUF[7] = { "", "m", "7", "maj7", "m7", "dim", "sus4" };
     int r = (static_cast<int>(rootPc) + static_cast<int>(transpose)) % 12;
     if (r < 0) r += 12;
     uint8_t q = (qual < 7u) ? qual : 0u;
-    snprintf(out, len, "%s%s", notePcName(static_cast<uint8_t>(r)), SUF[q]);
+    if (slashBassPc >= 0 && (slashBassPc % 12) != static_cast<int>(rootPc % 12u)) {
+        int b = (static_cast<int>(slashBassPc) + static_cast<int>(transpose)) % 12;
+        if (b < 0) b += 12;
+        snprintf(out, len, "%s%s/%s", notePcName(static_cast<uint8_t>(r)), SUF[q], notePcName(static_cast<uint8_t>(b)));
+    } else {
+        snprintf(out, len, "%s%s", notePcName(static_cast<uint8_t>(r)), SUF[q]);
+    }
 }
 
 } // namespace arr
@@ -386,6 +402,7 @@ struct MelVoice {
     uint8_t  ch            = 0;
     uint8_t  note          = 60;
     uint8_t  kind          = 0; // 0=Keys, 1=Bass, 2=Pad, 3=Lead/Solo
+    uint8_t  envStage      = 0; // 0=Attack, 1=Decay, 2=Sustain
     uint32_t phase         = 0;
     uint32_t phase2        = 0;
     uint32_t vibPhase      = 0;
@@ -393,7 +410,7 @@ struct MelVoice {
     uint32_t age           = 0;
     int32_t  envQ16        = 0;
     int32_t  fmEnvQ16      = 0;
-    int32_t  attStepQ16    = 8192;
+    int32_t  attStepQ16    = 1092;
     int32_t  sustainQ16    = 48000;
     int32_t  decMulQ15     = 32740;
     int32_t  relMulQ15     = 32400;
@@ -407,6 +424,7 @@ struct DrumVoice {
     uint32_t phase        = 0;
     uint32_t phase2       = 0;
     uint32_t inc          = 0;
+    uint32_t inc2         = 0;
     uint32_t incEnd       = 0;
     uint32_t rng          = 0x13579BDFu;
     uint32_t sampleIdx    = 0;
@@ -455,7 +473,8 @@ uint8_t   g_chVol[16];
 bool      g_chSustain[16];
 int16_t   g_chBend[16];
 uint32_t  g_voiceSeq = 0;
-int32_t   g_chimeTimer = -1; // >0 時倒數播放第二聲確認提示音 G5
+int32_t   g_chimeTimer = -1; // >0 時倒數執行兩段式確認提示音 (C5 -> G5 -> Release)
+uint8_t   g_chimeStage = 0;
 
 inline bool isEnabled() {
     return g_enabled.load(std::memory_order_acquire);
@@ -610,6 +629,7 @@ void resetAllVoices() {
         g_chBend[ch] = 0;
     }
     g_chimeTimer = -1;
+    g_chimeStage = 0;
 }
 
 void syncVolFromShadow() {
@@ -747,7 +767,8 @@ void triggerDrum(uint8_t note, uint8_t vel) {
 
     d.inc = freqToInc(fStart);
     d.incEnd = freqToInc(fEnd);
-    d.phase2 = (f2 > 0.0f) ? freqToInc(f2) : 0u; // 借用 phase2 暫存副振盪器步進? 否，副音僅用比率!
+    d.phase2 = 0u;
+    d.inc2 = (f2 > 0.0f) ? freqToInc(f2) : 0u;
     uint32_t amp = (static_cast<uint32_t>(vel) * static_cast<uint32_t>(chV) * 26000u) / (127u * 127u);
     d.gainQ15 = static_cast<int32_t>(amp);
 }
@@ -788,9 +809,19 @@ void triggerMelodic(uint8_t ch, uint8_t note, uint8_t vel) {
         }
     }
     if (slot < 0) {
+        // 優先搶佔低優先權聲部 (Pad=0 < Keys=1 < Lead=2 < Bass=3)，同優先權取最舊者
+        auto voicePrio = [](uint8_t k) -> uint8_t {
+            if (k == 2u) return 0u; // Pad
+            if (k == 0u) return 1u; // Keys
+            if (k == 3u) return 2u; // Lead/Solo
+            return 3u;              // Bass
+        };
+        uint8_t lowestPrio = 0xFFu;
         uint32_t oldestAge = 0xFFFFFFFFu;
         for (size_t i = 0; i < MAX_VOICES; i++) {
-            if (g_voices[i].age < oldestAge) {
+            uint8_t pr = voicePrio(g_voices[i].kind);
+            if (pr < lowestPrio || (pr == lowestPrio && g_voices[i].age < oldestAge)) {
+                lowestPrio = pr;
                 oldestAge = g_voices[i].age;
                 slot = static_cast<int>(i);
             }
@@ -805,6 +836,7 @@ void triggerMelodic(uint8_t ch, uint8_t note, uint8_t vel) {
     v.ch = ch;
     v.note = note;
     v.kind = kind;
+    v.envStage = 0u;
     v.phase = 0;
     v.phase2 = 0;
     v.vibPhase = 0;
@@ -817,28 +849,28 @@ void triggerMelodic(uint8_t ch, uint8_t note, uint8_t vel) {
     int baseGain = 9500;
     if (kind == 1u) {
         // Bass：快速擊弦起音 + 緊實延續
-        v.attStepQ16 = 10922; // ~2.5ms
+        v.attStepQ16 = 1092;  // ~2.5ms @ 24kHz
         v.sustainQ16 = 44000;
         v.decMulQ15 = 32748;
         v.relMulQ15 = 32380;
         baseGain = 15500;
     } else if (kind == 0u) {
         // Keys (EP)：亮麗 FM 起音 + 柔和延音
-        v.attStepQ16 = 9362;  // ~3ms
+        v.attStepQ16 = 910;   // ~3.0ms @ 24kHz
         v.sustainQ16 = 38000;
         v.decMulQ15 = 32752;
         v.relMulQ15 = 32500;
         baseGain = 10500;
     } else if (kind == 2u) {
         // Pad：圓潤漸入襯底，避免蓋過主旋律
-        v.attStepQ16 = 109;   // ~25ms
+        v.attStepQ16 = 109;   // ~25ms @ 24kHz
         v.sustainQ16 = 54000;
         v.decMulQ15 = 32766;
         v.relMulQ15 = 32660;
         baseGain = 6200;
     } else {
         // Lead / Ch4 Guide / MicroFreak 練習代理音色：清晰明亮好辨識
-        v.attStepQ16 = 6554;  // ~4ms
+        v.attStepQ16 = 683;   // ~4.0ms @ 24kHz
         v.sustainQ16 = 52000;
         v.decMulQ15 = 32758;
         v.relMulQ15 = 32500;
@@ -925,7 +957,8 @@ void handleEvt(const SynthEvt& e) {
         break;
     case EVT_CHIME:
         triggerMelodic(arr::CH_SOLO, 72u, 90u); // C5 提示音
-        g_chimeTimer = 2400;                   // 100ms 後補 G5 並自動釋放
+        g_chimeTimer = 2400;                   // 100ms 後切至 G5
+        g_chimeStage = 1u;
         break;
     default:
         break;
@@ -937,9 +970,16 @@ void renderBlock(int16_t* out, size_t len) {
         if (g_chimeTimer > 0) {
             g_chimeTimer--;
             if (g_chimeTimer == 0) {
-                triggerMelodic(arr::CH_SOLO, 79u, 96u); // G5
-                releaseMelodic(arr::CH_SOLO, 72u);
-                releaseMelodic(arr::CH_SOLO, 79u);
+                if (g_chimeStage == 1u) {
+                    releaseMelodic(arr::CH_SOLO, 72u);
+                    triggerMelodic(arr::CH_SOLO, 79u, 96u); // G5
+                    g_chimeTimer = 2880;                    // 120ms 後釋放 G5
+                    g_chimeStage = 2u;
+                } else {
+                    releaseMelodic(arr::CH_SOLO, 79u);
+                    g_chimeStage = 0u;
+                    g_chimeTimer = -1;
+                }
             }
         }
 
@@ -956,12 +996,17 @@ void renderBlock(int16_t* out, size_t len) {
                     v.active = false;
                     continue;
                 }
-            } else {
-                if (v.envQ16 < v.sustainQ16) {
-                    v.envQ16 += v.attStepQ16;
-                    if (v.envQ16 > 65536) v.envQ16 = 65536;
-                } else {
-                    v.envQ16 = (v.envQ16 * v.decMulQ15) >> 15;
+            } else if (v.envStage == 0u) {
+                v.envQ16 += v.attStepQ16;
+                if (v.envQ16 >= 65536) {
+                    v.envQ16 = 65536;
+                    v.envStage = 1u;
+                }
+            } else if (v.envStage == 1u) {
+                v.envQ16 = (v.envQ16 * v.decMulQ15) >> 15;
+                if (v.envQ16 <= v.sustainQ16) {
+                    v.envQ16 = v.sustainQ16;
+                    v.envStage = 2u;
                 }
             }
             v.fmEnvQ16 = (v.fmEnvQ16 * 32720) >> 15;
@@ -969,7 +1014,9 @@ void renderBlock(int16_t* out, size_t len) {
             uint32_t inc = v.baseInc;
             int16_t pb = g_chBend[v.ch];
             if (pb != 0) {
-                int64_t delta = (static_cast<int64_t>(inc) * static_cast<int64_t>(pb) * 15) >> 17;
+                // 標準 ±2 半音 (+12.25% / -10.91%)，避免 8x 過調與整數溢位
+                int64_t coeff = (pb > 0) ? 16051LL : 14300LL;
+                int64_t delta = (static_cast<int64_t>(inc) * static_cast<int64_t>(pb) * coeff) >> 30;
                 inc = static_cast<uint32_t>(static_cast<int64_t>(inc) + delta);
             }
 
@@ -1045,9 +1092,10 @@ void renderBlock(int16_t* out, size_t len) {
             d.hpLastOut = hp;
 
             int32_t tone = fastSin(d.phase);
-            if (d.note == 56u || d.note == 51u || d.note == 53u || d.note == 59u || d.note == 49u || d.note == 57u) {
-                // 金屬雙頻非整數倍泛音
-                tone = (tone + fastSin((d.phase * 3u) >> 1)) >> 1;
+            if (d.inc2 != 0u) {
+                // 獨立副振盪器累加相位，避免 32-bit 相位溢位產生金屬爆音
+                d.phase2 += d.inc2;
+                tone = (tone + fastSin(d.phase2)) >> 1;
             } else if (d.note == 35u || d.note == 36u) {
                 // 大鼓輕微飽和二倍泛音，強化小喇叭低音穿透力
                 tone = (tone * 24000 + (fastSin(d.phase << 1) * 9000)) >> 15;
@@ -1245,8 +1293,8 @@ inline void channelPressure(uint8_t ch, uint8_t val) {
 }
 
 inline void allNotesOff(uint8_t ch) {
+    cc(ch, 64, 0);  // Sustain Pedal Off (先釋放延音踏板再關音，避免外接音源殘留延音)
     cc(ch, 123, 0); // All Notes Off
-    cc(ch, 64, 0);  // Sustain Pedal Off
     spksynth::onAllNotesOff(ch);
 }
 
@@ -1535,7 +1583,11 @@ void bleScanCompleteCB(BLEScanResults scanResults) {
     g_bleScanning = false;
     BLEDevice::getScan()->clearResults();
     if (g_bleFoundTarget && g_targetDev && !g_bleConnected && !g_bleConnecting) {
-        xTaskCreatePinnedToCore(bleConnectTask, "ble_conn", 4096, nullptr, 2, nullptr, 0);
+        g_bleConnecting = true;
+        if (xTaskCreatePinnedToCore(bleConnectTask, "ble_conn", 4096, nullptr, 2, nullptr, 0) != pdPASS) {
+            g_bleConnecting = false;
+            snprintf(g_bleStatus, sizeof(g_bleStatus), "BLE Task Fail");
+        }
     } else if (!g_bleConnected && !g_bleConnecting) {
         snprintf(g_bleStatus, sizeof(g_bleStatus), "BLE Not Found");
     }
@@ -1878,6 +1930,7 @@ struct ChordLabelEvt {
     uint32_t tick = 0;
     uint8_t rootPc = 0;
     uint8_t qual = 0;
+    uint8_t bassPc = 0xFFu; // 0..11 = 斜線轉位低音, 0xFF = 無轉位(根音)
 };
 
 struct KeySigInfo {
@@ -2054,8 +2107,9 @@ uint16_t buildScaleMaskFromKeySig(const KeySigInfo& ks) {
     return mask;
 }
 
-// 解析 app.py 寫入 Chord 軌的和弦名稱標籤 (如 Em, F#m7, Bbmaj7, G/B)
-bool parseChordSymbolLabel(const char* s, size_t len, uint8_t& outRootPc, uint8_t& outQual) {
+// 解析 app.py 寫入 Chord 軌的和弦名稱標籤 (如 Em, F#m7, Bbmaj7, G/B, Dm7/G)
+bool parseChordSymbolLabel(const char* s, size_t len, uint8_t& outRootPc, uint8_t& outQual, uint8_t* outBassPc = nullptr) {
+    if (outBassPc) *outBassPc = 0xFFu;
     if (!s || len == 0) return false;
     size_t st = 0;
     while (st < len && (s[st] == ' ' || s[st] == '\t' || s[st] == '\r' || s[st] == '\n')) st++;
@@ -2064,35 +2118,54 @@ bool parseChordSymbolLabel(const char* s, size_t len, uint8_t& outRootPc, uint8_
     }
     if (len <= st) return false;
 
-    char c0 = static_cast<char>(toupper(static_cast<unsigned char>(s[st])));
-    int basePc = -1;
-    switch (c0) {
-        case 'C': basePc = 0; break;
-        case 'D': basePc = 2; break;
-        case 'E': basePc = 4; break;
-        case 'F': basePc = 5; break;
-        case 'G': basePc = 7; break;
-        case 'A': basePc = 9; break;
-        case 'B': basePc = 11; break;
-        default: return false;
-    }
-
-    size_t idx = st + 1;
-    if (idx < len) {
-        if (s[idx] == '#') {
-            basePc = (basePc + 1) % 12;
-            idx++;
-        } else if (s[idx] == 'b') {
-            basePc = (basePc + 11) % 12;
-            idx++;
+    auto parseNotePc = [](const char* p, size_t maxLen, size_t& consumed) -> int {
+        if (maxLen == 0) return -1;
+        char c0 = static_cast<char>(toupper(static_cast<unsigned char>(p[0])));
+        int pc = -1;
+        switch (c0) {
+            case 'C': pc = 0; break;
+            case 'D': pc = 2; break;
+            case 'E': pc = 4; break;
+            case 'F': pc = 5; break;
+            case 'G': pc = 7; break;
+            case 'A': pc = 9; break;
+            case 'B': pc = 11; break;
+            default: return -1;
         }
-    }
+        consumed = 1;
+        if (maxLen > 1) {
+            if (p[1] == '#') {
+                pc = (pc + 1) % 12;
+                consumed = 2;
+            } else if (p[1] == 'b') {
+                pc = (pc + 11) % 12;
+                consumed = 2;
+            }
+        }
+        return pc;
+    };
 
-    // 截斷斜線和弦轉位部分 (如 G/B -> 解析 G)
+    size_t rootConsumed = 0;
+    int basePc = parseNotePc(s + st, len - st, rootConsumed);
+    if (basePc < 0) return false;
+    size_t idx = st + rootConsumed;
+
+    // 解析斜線和弦轉位低音 (如 G/B -> root=G, bass=B)
     size_t slashPos = idx;
     while (slashPos < len && s[slashPos] != '/') slashPos++;
     size_t sufLen = slashPos - idx;
     if (sufLen >= 12) return false;
+
+    uint8_t parsedBass = 0xFFu;
+    if (slashPos + 1u < len) {
+        size_t bSt = slashPos + 1u;
+        while (bSt < len && (s[bSt] == ' ' || s[bSt] == '\t')) bSt++;
+        size_t bConsumed = 0;
+        int bPc = parseNotePc(s + bSt, len - bSt, bConsumed);
+        if (bPc >= 0 && bSt + bConsumed == len) {
+            parsedBass = static_cast<uint8_t>(bPc);
+        }
+    }
 
     char sufRaw[12];
     char sufLow[12];
@@ -2104,12 +2177,16 @@ bool parseChordSymbolLabel(const char* s, size_t len, uint8_t& outRootPc, uint8_
     sufLow[sufLen] = '\0';
 
     uint8_t q = arr::QUAL_MAJ;
-    if (sufLen == 0 || strcmp(sufLow, "maj") == 0 || strcmp(sufLow, "6") == 0 || strcmp(sufLow, "add9") == 0) {
+    if (sufLen == 0 || strcmp(sufLow, "maj") == 0 || strcmp(sufLow, "6") == 0 ||
+        strcmp(sufLow, "add9") == 0 || strcmp(sufLow, "5") == 0 ||
+        strcmp(sufLow, "aug") == 0 || strcmp(sufLow, "+") == 0) {
         q = arr::QUAL_MAJ;
-    } else if (strcmp(sufRaw, "M7") == 0 || strcmp(sufLow, "maj7") == 0 || strcmp(sufLow, "maj9") == 0) {
+    } else if (strcmp(sufRaw, "M7") == 0 || strcmp(sufLow, "maj7") == 0 ||
+               strcmp(sufLow, "maj9") == 0 || strcmp(sufLow, "maj13") == 0) {
         q = arr::QUAL_MAJ7;
     } else if (strcmp(sufLow, "m") == 0 || strcmp(sufLow, "min") == 0 ||
-               strcmp(sufLow, "minor") == 0 || strcmp(sufLow, "-") == 0) {
+               strcmp(sufLow, "minor") == 0 || strcmp(sufLow, "-") == 0 ||
+               strcmp(sufLow, "m6") == 0 || strcmp(sufLow, "madd9") == 0) {
         q = arr::QUAL_MIN;
     } else if (strcmp(sufLow, "m7") == 0 || strcmp(sufLow, "min7") == 0 || strcmp(sufLow, "-7") == 0 ||
                strcmp(sufLow, "m9") == 0 || strcmp(sufLow, "m11") == 0) {
@@ -2120,7 +2197,8 @@ bool parseChordSymbolLabel(const char* s, size_t len, uint8_t& outRootPc, uint8_
                strcmp(sufLow, "7sus4") == 0 || strcmp(sufLow, "sus2") == 0) {
         q = arr::QUAL_SUS4;
     } else if (strcmp(sufLow, "7") == 0 || strcmp(sufLow, "dom7") == 0 ||
-               strcmp(sufLow, "9") == 0 || strcmp(sufLow, "13") == 0) {
+               strcmp(sufLow, "9") == 0 || strcmp(sufLow, "13") == 0 ||
+               strcmp(sufLow, "7b9") == 0 || strcmp(sufLow, "7#9") == 0 || strcmp(sufLow, "7#5") == 0) {
         q = arr::QUAL_DOM7;
     } else {
         return false;
@@ -2128,6 +2206,7 @@ bool parseChordSymbolLabel(const char* s, size_t len, uint8_t& outRootPc, uint8_
 
     outRootPc = static_cast<uint8_t>(basePc);
     outQual = q;
+    if (outBassPc) *outBassPc = parsedBass;
     return true;
 }
 
@@ -2329,14 +2408,14 @@ bool scanOrExtractTrack(StreamMidReader& r, uint32_t trkStart, uint32_t trkLen, 
                 keySig->sf = static_cast<int8_t>(kd[0]);
                 keySig->mi = (kd[1] != 0) ? 1u : 0u;
             } else if ((mtRaw == 0x05 || mtRaw == 0x01) && ml > 0 && outLabels && outLabelCount && *outLabelCount < maxLabels) {
-                char lbuf[16];
+                char lbuf[24];
                 size_t take = std::min<size_t>(ml, sizeof(lbuf) - 1u);
                 if (take > 0 && !r.readBytes(reinterpret_cast<uint8_t*>(lbuf), take)) break;
                 lbuf[take] = '\0';
                 if (ml > take && !r.skip(ml - static_cast<uint32_t>(take))) break;
-                uint8_t rPc = 0, q = 0;
-                if (parseChordSymbolLabel(lbuf, take, rPc, q)) {
-                    outLabels[*outLabelCount] = { tick, rPc, q };
+                uint8_t rPc = 0, q = 0, bPc = 0xFFu;
+                if (parseChordSymbolLabel(lbuf, take, rPc, q, &bPc)) {
+                    outLabels[*outLabelCount] = { tick, rPc, q, bPc };
                     (*outLabelCount)++;
                 }
             } else {
@@ -2382,6 +2461,8 @@ bool scanOrExtractTrack(StreamMidReader& r, uint32_t trkStart, uint32_t trkLen, 
                 }
                 if (extractNotes && outNotes && outCount) {
                     int freeIdx = -1;
+                    int oldestIdx = 0;
+                    uint32_t oldestTick = 0xFFFFFFFFu;
                     for (int k = 0; k < 16; k++) {
                         if (act[k].active && act[k].ch == ch && act[k].pitch == d1) {
                             if (*outCount < maxOutNotes) {
@@ -2395,8 +2476,24 @@ bool scanOrExtractTrack(StreamMidReader& r, uint32_t trkStart, uint32_t trkLen, 
                             act[k].active = false;
                         }
                         if (!act[k].active && freeIdx < 0) freeIdx = k;
+                        if (act[k].active && act[k].startTick < oldestTick) {
+                            oldestTick = act[k].startTick;
+                            oldestIdx = k;
+                        }
                     }
-                    if (freeIdx >= 0) act[freeIdx] = { true, ch, d1, d2, tick };
+                    if (freeIdx < 0) {
+                        // 活動槽滿時搶佔最舊音符並先行結算，避免漏收 NoteOff 導致後續音符全掉
+                        if (act[oldestIdx].active && *outCount < maxOutNotes) {
+                            uint64_t sUs = tickToUs(act[oldestIdx].startTick, ppqn, sortedTempos, sortedTempoCount);
+                            uint64_t eUs = tickToUs(tick, ppqn, sortedTempos, sortedTempoCount);
+                            outNotes[*outCount] = makeRawNote(
+                                sUs, eUs > sUs ? eUs - sUs : 10000ULL,
+                                act[oldestIdx].pitch, act[oldestIdx].vel);
+                            (*outCount)++;
+                        }
+                        freeIdx = oldestIdx;
+                    }
+                    act[freeIdx] = { true, ch, d1, d2, tick };
                 }
             } else if (cmd == 0x80u || (cmd == 0x90u && d2 == 0)) {
                 if (extractNotes && outNotes && outCount) {
@@ -2918,34 +3015,50 @@ bool loadMidiFile(const char* fullPath, arr::SongData& song, char* errBuf, size_
                 if (bStartUs > c.startUs + fileBeatUs / 2u) break;
             }
         }
-        c.bassNote = foundBass ? foundBass : shiftIntoBassRange(c.rawPCount > 0 ? c.rawPitches[0] : 48);
-        detectChordRootAndQual(c.rawPitches, c.rawPCount, c.bassNote, c.rootPc, c.qual, songScaleMask);
+        uint8_t bassHint = foundBass ? foundBass : shiftIntoBassRange(c.rawPCount > 0 ? c.rawPitches[0] : 48);
+        detectChordRootAndQual(c.rawPitches, c.rawPCount, bassHint, c.rootPc, c.qual, songScaleMask);
+        // 有獨立 Bass 軌時保留原曲轉位低音；無 Bass 軌（如純鋼琴 Chordify）則對齊和弦根音避免誤判轉位
+        c.bassNote = foundBass ? foundBass : shiftIntoBassRange(static_cast<uint8_t>(48u + c.rootPc));
     }
 
-    // 寫入無截斷 1024 拍時間軸（使用檔案精確 fileBeatUs 消除非整數 BPM 飄移）
+    // 寫入無截斷 1024 拍時間軸（以 originUs 絕對時間量化，消除切分和弦累積漂移並與 evts/Marker 100% 對齊）
+    uint32_t originUs = clusters[0].startUs;
     memset(song.qCells, 0, sizeof(song.qCells));
-    size_t curQ = 0;
-    for (size_t i = 0; i < clusterCount && curQ < arr::MAX_QUARTERS; i++) {
+    size_t maxEndQ = 0;
+    for (size_t i = 0; i < clusterCount; i++) {
         const ChordCluster& c = clusters[i];
-        uint32_t ioiUs = (i + 1 < clusterCount) ? (clusters[i + 1].startUs - c.startUs) : c.durUs;
-        size_t ioiQ = static_cast<size_t>((ioiUs + fileBeatUs / 2u) / fileBeatUs);
-        if (ioiQ < 1) ioiQ = 1;
-        size_t durQ = static_cast<size_t>((c.durUs + fileBeatUs / 2u) / fileBeatUs);
-        if (durQ < 1) durQ = 1;
-        if (durQ > ioiQ) durQ = ioiQ;
+        uint32_t relUs = (c.startUs >= originUs) ? (c.startUs - originUs) : 0u;
+        size_t qStart = static_cast<size_t>((static_cast<uint64_t>(relUs) + fileBeatUs / 2ULL) / fileBeatUs);
+        if (qStart >= arr::MAX_QUARTERS) break;
 
-        for (size_t k = 0; k < durQ && (curQ + k) < arr::MAX_QUARTERS; k++) {
-            arr::QuarterCell& qc = song.qCells[curQ + k];
+        size_t qNext = arr::MAX_QUARTERS;
+        if (i + 1u < clusterCount) {
+            uint32_t nextRelUs = (clusters[i + 1u].startUs >= originUs) ? (clusters[i + 1u].startUs - originUs) : 0u;
+            qNext = static_cast<size_t>((static_cast<uint64_t>(nextRelUs) + fileBeatUs / 2ULL) / fileBeatUs);
+            if (qNext <= qStart) qNext = qStart + 1u;
+        }
+        size_t durQ = static_cast<size_t>((static_cast<uint64_t>(c.durUs) + fileBeatUs / 2ULL) / fileBeatUs);
+        if (durQ < 1u) durQ = 1u;
+        size_t qEnd = std::min<size_t>(arr::MAX_QUARTERS, std::min<size_t>(qStart + durQ, qNext));
+        if (qEnd <= qStart) qEnd = std::min<size_t>(arr::MAX_QUARTERS, qStart + 1u);
+
+        for (size_t q = qStart; q < qEnd; q++) {
+            arr::QuarterCell& qc = song.qCells[q];
             memcpy(qc.notes, c.notes, 4);
             qc.count = c.count;
             qc.vel = c.vel;
             qc.bassNote = c.bassNote;
-            qc.isOnset = (k == 0) ? 1u : 0u;
+            qc.isOnset = (q == qStart) ? 1u : 0u;
             qc.rootPc = c.rootPc;
             qc.qual = c.qual;
         }
-        curQ += ioiQ;
+        if (i + 1u < clusterCount && qNext < arr::MAX_QUARTERS) {
+            if (qNext > maxEndQ) maxEndQ = qNext;
+        } else if (qEnd > maxEndQ) {
+            maxEndQ = qEnd;
+        }
     }
+    size_t curQ = std::min<size_t>(arr::MAX_QUARTERS, maxEndQ);
 
     if (curQ == 0) {
         f.close();
@@ -2965,11 +3078,10 @@ bool loadMidiFile(const char* fullPath, arr::SongData& song, char* errBuf, size_
     song.totalBars = static_cast<uint16_t>((curQ + 3u) / 4u);
     buildTitleFromPath(fullPath, song.title, sizeof(song.title));
 
-    uint32_t originUs = clusters[0].startUs;
     clusters = nullptr;
     song.evtCount = 0;
 
-    // 非 Chordify 且內含 Lyrics/Text 和弦標籤時，直接覆寫和弦名稱 (CHORD_SRC_LABEL)
+    // 非 Chordify 且內含 Lyrics/Text 和弦標籤時，同步覆寫和弦名稱、轉位低音與和聲配置 (CHORD_SRC_LABEL)
     if (!song.isChordify && chordLabels && chordLabelCount > 0) {
         std::sort(chordLabels.get(), chordLabels.get() + chordLabelCount,
                   [](const ChordLabelEvt& a, const ChordLabelEvt& b) { return a.tick < b.tick; });
@@ -2993,18 +3105,18 @@ bool loadMidiFile(const char* fullPath, arr::SongData& song, char* errBuf, size_
             }
             uint8_t rPc = chordLabels[li].rootPc;
             uint8_t qual = chordLabels[li].qual;
+            uint8_t bPc = (chordLabels[li].bassPc < 12u) ? chordLabels[li].bassPc : rPc;
             uint8_t base = static_cast<uint8_t>(60u + rPc);
+            uint8_t bassMidi = shiftIntoBassRange(static_cast<uint8_t>(48u + bPc));
             for (uint16_t q = q0; q < q1; q++) {
                 arr::QuarterCell& qc = song.qCells[q];
                 qc.rootPc = rPc;
                 qc.qual = qual;
+                qc.count = 4;
+                for (int k = 0; k < 4; k++) qc.notes[k] = static_cast<uint8_t>(base + IV[qual % 7u][k]);
+                if (qc.vel == 0) qc.vel = 96;
+                qc.bassNote = bassMidi;
                 if (q == q0) qc.isOnset = 1u;
-                if (qc.count == 0) {
-                    qc.count = 4;
-                    for (int k = 0; k < 4; k++) qc.notes[k] = static_cast<uint8_t>(base + IV[qual % 7u][k]);
-                    qc.vel = 96;
-                    qc.bassNote = shiftIntoBassRange(base);
-                }
             }
         }
     }
@@ -3199,6 +3311,11 @@ bool g_sdMounted = false;
 SPIClass g_sdSpi(FSPI);
 
 bool initSD() {
+    if (g_sdMounted) {
+        SD.end();
+        g_sdMounted = false;
+        delay(10);
+    }
     g_sdSpi.begin(arr::SD_SCK_PIN, arr::SD_MISO_PIN, arr::SD_MOSI_PIN, arr::SD_CS_PIN);
     if (!SD.begin(arr::SD_CS_PIN, g_sdSpi, 25000000u, "/sd", arr::SD_MAX_FILES)) {
         delay(20);
@@ -3632,8 +3749,8 @@ constexpr StyleSpec STYLE_SPECS[arr::STYLE_COUNT] = {
         {
             { B("x.......x......."), B("....x.......x..."), 0, B("x.x.x.x.x.x.x.x."), 0, 0,0,0, 0, 0, B("x...x...x...x..."), 0 },
             { B("x.......x.x....."), B("....x.......x..."), 0, B("..x.x.x...x.x.x."), B("x.......x......."), 0,0,0, 0, 0, B("x...x...x...x..."), 0 },
-            { B("x..x....x.x....."), B("....x.......x..."), 0, 0, B("x.x.x.x.x.x.x.x."), 0,0,0, B("x.x.x.x.x.x.x.x."), 0, B("x...x...x...x..."), 0 },
-            { B("x..x..x.x.x..xx."), B("....x.......x..."), 0, 0, B("x.x.x.x.x.x.x.x."), 0,0,0, B("xxxxxxxxxxxxxxxx"), 0, B("x...x...x...x..."), 0 }
+            { B("x..x....x.x....."), B("....x.......x..."), 0, 0, B("..............x."), 0,0,0, B("x.x.x.x.x.x.x.x."), 0, B("x...x...x...x..."), 0 },
+            { B("x..x..x.x.x..xx."), B("....x.......x..."), 0, 0, B("......x.......x."), 0,0,0, B("x.x.x.x.x.x.x.x."), B("....x.......x..."), B("x...x...x...x..."), 0 }
         },
         { FILL_PHRASE_SUBTLE, CUE_ROCK, FILL_ROCK_BUILD, FILL_CLIMAX },
         { B("x.......x.x....."), B("....x.......x..."), 0, 0, B("x.x.x.x.x.x.x.x."), 0,0,0, 0, 0, B("x...x...x...x..."), 0 },
@@ -3937,6 +4054,7 @@ struct ArrangerState {
     arr::SectionState pendingSection = arr::SEC_NONE;
     arr::SectionState returnMainSection = arr::SEC_MAIN_A;
     uint8_t specialBarIdx = 0;       // Intro (0..3) / Ending (0..2) 小節計數
+    uint8_t specialBeatInBar = 0;    // Intro / Ending 獨立拍數計數 (0..3)，不覆寫歌曲 curQuarter
     bool fillActive = false;         // 當前小節是否處於過門模式
     bool fullBarFill = false;        // 是否為整小節過門 (如 Intro -> 主歌進唱提示)
     bool crashNextBeat1 = false;     // 下一小節第 1 拍是否敲 Crash
@@ -3949,6 +4067,7 @@ struct ArrangerState {
     uint16_t curQuarter = 0;    // 0..song.totalQuarters-1
     uint8_t tickInBeat = 0;     // 0..23
     uint32_t totalSteps = 0;
+    uint32_t arpStepCounter = 0; // 僅於實際觸發琶音時遞增，避免三連音 1/8 與 1/4 重複音符
 
     // 活動中音符追蹤
     ActiveTrackNotes actKeys;
@@ -4213,16 +4332,21 @@ arr::QuarterCell getIntroOrEndingCell(bool isIntro, uint8_t barIdx, uint8_t beat
     return qc;
 }
 
+inline int8_t getEffectiveTranspose(bool isSplitChord) {
+    bool splitActive = isSplitChord || (g_arr.routeMode == arr::ROUTE_SPLIT && g_arr.splitChordValid);
+    return (splitActive && !g_arr.kbdFollowTranspose) ? 0 : g_arr.transpose;
+}
+
 // 取得當前正在發聲的拍點和弦 (回傳唯讀參考以避免每 tick 拷貝)
 const arr::QuarterCell& getActiveCell(bool& outIsSplit, arr::QuarterCell& scratch) {
     if (g_arr.curSection == arr::SEC_INTRO) {
         outIsSplit = false;
-        scratch = getIntroOrEndingCell(true, g_arr.specialBarIdx, static_cast<uint8_t>(g_arr.curQuarter & 3u));
+        scratch = getIntroOrEndingCell(true, g_arr.specialBarIdx, g_arr.specialBeatInBar);
         return scratch;
     }
     if (g_arr.curSection == arr::SEC_ENDING) {
         outIsSplit = false;
-        scratch = getIntroOrEndingCell(false, g_arr.specialBarIdx, static_cast<uint8_t>(g_arr.curQuarter & 3u));
+        scratch = getIntroOrEndingCell(false, g_arr.specialBarIdx, g_arr.specialBeatInBar);
         return scratch;
     }
     if (g_arr.routeMode == arr::ROUTE_SPLIT && g_arr.splitChordValid) {
@@ -4287,21 +4411,22 @@ void triggerTuttiBreakHit() {
     bool isSplit = false;
     arr::QuarterCell scratch;
     const arr::QuarterCell& qc = getActiveCell(isSplit, scratch);
+    int8_t tr = getEffectiveTranspose(isSplit);
     if (!g_arr.muteDrum) {
         midiout::noteOn(arr::CH_DRUM, stylegen::GM_CRASH, 114);
         midiout::noteOn(arr::CH_DRUM, stylegen::GM_KICK, 118);
         g_arr.flashDrumMs = millis() + 90u;
     }
     if (!g_arr.muteBass && qc.count > 0) {
-        int r = (qc.bassNote > 0) ? (static_cast<int>(qc.bassNote) + g_arr.transpose)
-                                  : (36 + static_cast<int>(qc.rootPc) + g_arr.transpose);
+        int r = (qc.bassNote > 0) ? (static_cast<int>(qc.bassNote) + tr)
+                                  : (36 + static_cast<int>(qc.rootPc) + tr);
         uint8_t b = clampBassNote(r);
         triggerTrackNotes(arr::CH_BASS, g_arr.actBass, &b, 1, 114, 10);
         g_arr.flashBassMs = millis() + 90u;
     }
     if (!g_arr.muteKeys && qc.count > 0) {
         uint8_t pool[8];
-        buildChordPool(qc, g_arr.transpose, pool);
+        buildChordPool(qc, tr, pool);
         uint8_t cnt = std::min<uint8_t>(4u, qc.count);
         triggerTrackNotes(arr::CH_KEYS, g_arr.actKeys, pool, cnt, 110, 10);
         g_arr.flashKeysMs = millis() + 90u;
@@ -4568,7 +4693,7 @@ void requestEnding() {
     if (g_arr.curSection == arr::SEC_ENDING) {
         if (g_arr.specialBarIdx < 2u) {
             g_arr.specialBarIdx = 2u;
-            g_arr.curQuarter = 0;
+            g_arr.specialBeatInBar = 0u;
         }
         setPadFeedback("ENDING FINAL!");
         return;
@@ -4732,10 +4857,11 @@ void stepBassTable(const arr::QuarterCell& qc, bool isSplitChord, uint8_t stepId
 
     // BREAK 與 ENDING Bar 2 的非第 0 步留白
     if (g_arr.curSection == arr::SEC_BREAK) return;
+    int tr = getEffectiveTranspose(isSplitChord);
     if (g_arr.curSection == arr::SEC_ENDING && g_arr.specialBarIdx >= 2u) {
         if (stepIdx == 0u) {
-            int r = (qc.bassNote > 0) ? (static_cast<int>(qc.bassNote) + g_arr.transpose)
-                                      : (36 + static_cast<int>(qc.rootPc) + g_arr.transpose);
+            int r = (qc.bassNote > 0) ? (static_cast<int>(qc.bassNote) + tr)
+                                      : (36 + static_cast<int>(qc.rootPc) + tr);
             uint8_t n = clampBassNote(r);
             triggerTrackNotes(arr::CH_BASS, g_arr.actBass, &n, 1, 104, 72);
             g_arr.flashBassMs = millis() + 120u;
@@ -4772,12 +4898,12 @@ void stepBassTable(const arr::QuarterCell& qc, bool isSplitChord, uint8_t stepId
                        : static_cast<uint16_t>((1u + holdCount) * unitTicks - 1u);
     if (gateTicks < 4u) gateTicks = 4u;
 
-    int tr = g_arr.transpose;
-    int root = (qc.bassNote > 0) ? (static_cast<int>(qc.bassNote) + tr)
-                                 : (36 + static_cast<int>(qc.rootPc) + tr);
     int pcRoot = (static_cast<int>(qc.rootPc) + tr) % 12;
     if (pcRoot < 0) pcRoot += 12;
-    if ((root % 12 + 12) % 12 != pcRoot) root = 36 + pcRoot;
+    int chordRoot = 36 + pcRoot;
+
+    // 保留斜線和弦／轉位低音 (如 G/B -> Bass 落音為 B，而 3/5/6/7 音仍依和弦根音 G 計算避免不和諧)
+    int bassRoot = (qc.bassNote > 0) ? (static_cast<int>(qc.bassNote) + tr) : chordRoot;
 
     int thirdOff = (qc.qual == arr::QUAL_MIN || qc.qual == arr::QUAL_MIN7 || qc.qual == arr::QUAL_DIM) ? 3
                  : (qc.qual == arr::QUAL_SUS4 ? 5 : 4);
@@ -4785,22 +4911,28 @@ void stepBassTable(const arr::QuarterCell& qc, bool isSplitChord, uint8_t stepId
     int sixthOff = (qc.qual == arr::QUAL_MIN || qc.qual == arr::QUAL_MIN7) ? 8 : 9;
     int sevOff   = (qc.qual == arr::QUAL_MAJ7) ? 11 : 10;
 
-    uint8_t nRoot    = clampBassNote(root);
-    uint8_t nThird   = clampBassNote(root + thirdOff);
-    uint8_t nFifth   = clampBassNote(root + fifthOff);
-    uint8_t nFifthLo = clampBassNote(root + fifthOff - 12);
-    uint8_t nSixth   = clampBassNote(root + sixthOff);
-    uint8_t nSev     = clampBassNote(root + sevOff);
-    uint8_t nOct     = clampBassNote(root + 12);
+    uint8_t nRoot    = clampBassNote(bassRoot);
+    uint8_t nThird   = clampBassNote(chordRoot + thirdOff);
+    uint8_t nFifth   = clampBassNote(chordRoot + fifthOff);
+    uint8_t nFifthLo = clampBassNote(chordRoot + fifthOff - 12);
+    uint8_t nSixth   = clampBassNote(chordRoot + sixthOff);
+    uint8_t nSev     = clampBassNote(chordRoot + sevOff);
+    uint8_t nOct     = clampBassNote(bassRoot + 12);
 
     uint8_t nAppr = nFifth;
     if (!isSplitChord && g_arr.curSection >= arr::SEC_MAIN_A && g_arr.curSection <= arr::SEC_MAIN_D &&
         g_song.totalQuarters > 0) {
         uint16_t nqIdx = (g_arr.curQuarter + 1u) % g_song.totalQuarters;
         const arr::QuarterCell& nq = g_song.qCells[nqIdx];
-        if (nq.count > 0 && nq.rootPc != qc.rootPc) {
-            int target = 36 + ((static_cast<int>(nq.rootPc) + tr) % 12 + 12) % 12;
-            nAppr = clampBassNote((target > static_cast<int>(nRoot)) ? (target - 1) : (target + 1));
+        if (nq.count > 0) {
+            int curBassPc = ((bassRoot % 12) + 12) % 12;
+            int nextBass = (nq.bassNote > 0) ? (static_cast<int>(nq.bassNote) + tr)
+                                             : (36 + static_cast<int>(nq.rootPc) + tr);
+            int nextBassPc = ((nextBass % 12) + 12) % 12;
+            if (nextBassPc != curBassPc) {
+                int target = clampBassNote(nextBass);
+                nAppr = clampBassNote((target > static_cast<int>(nRoot)) ? (target - 1) : (target + 1));
+            }
         }
     }
 
@@ -4826,16 +4958,17 @@ void stepBassTable(const arr::QuarterCell& qc, bool isSplitChord, uint8_t stepId
     g_arr.flashBassMs = millis() + 70u;
 }
 
-void stepKeysTable(const arr::QuarterCell& qc, uint8_t stepIdx, uint8_t subInBeat,
+void stepKeysTable(const arr::QuarterCell& qc, bool isSplitChord, uint8_t stepIdx, uint8_t subInBeat,
                    uint8_t secIdx) {
     if (g_arr.muteKeys || qc.count == 0) return;
 
     // BREAK 與 ENDING Bar 2 特別收尾
     if (g_arr.curSection == arr::SEC_BREAK) return;
+    int8_t tr = getEffectiveTranspose(isSplitChord);
     if (g_arr.curSection == arr::SEC_ENDING && g_arr.specialBarIdx >= 2u) {
         if (stepIdx == 0u) {
             uint8_t pool[8];
-            buildChordPool(qc, g_arr.transpose, pool);
+            buildChordPool(qc, tr, pool);
             uint8_t cnt = std::min<uint8_t>(4u, qc.count);
             triggerTrackNotes(arr::CH_KEYS, g_arr.actKeys, pool, cnt, 96, 72);
             g_arr.flashKeysMs = millis() + 120u;
@@ -4844,7 +4977,7 @@ void stepKeysTable(const arr::QuarterCell& qc, uint8_t stepIdx, uint8_t subInBea
     }
 
     uint8_t pool[8];
-    uint8_t poolLen = buildChordPool(qc, g_arr.transpose, pool);
+    uint8_t poolLen = buildChordPool(qc, tr, pool);
     if (poolLen == 0) return;
 
     const stylegen::StyleSpec& sp = stylegen::STYLE_SPECS[g_arr.style];
@@ -4885,24 +5018,21 @@ void stepKeysTable(const arr::QuarterCell& qc, uint8_t stepIdx, uint8_t subInBea
         return;
     }
 
-    // 琶音模式
+    // 琶音模式（獨立 arpStepCounter 遞增，確保三連音 1/8 與 1/4 不跨拍重複同音）
     bool trig = false;
     uint16_t gate = 5;
-    uint32_t arpIdx = 0;
     if (arpDiv == 0) {
         trig = true;
         gate = sp.isTriplet ? 7u : 5u;
-        arpIdx = g_arr.totalSteps;
     } else if (arpDiv == 1) {
         trig = (subInBeat == 0u || subInBeat == 2u);
         gate = 10u;
-        arpIdx = g_arr.totalSteps / 2u;
     } else {
         trig = (subInBeat == 0u);
         gate = 20u;
-        arpIdx = g_arr.totalSteps / 4u;
     }
     if (!trig) return;
+    uint32_t arpIdx = g_arr.arpStepCounter++;
 
     uint8_t activePoolLen = twoOct ? poolLen : std::min<uint8_t>(4u, qc.count > 0 ? qc.count : 3u);
     if (activePoolLen == 0) activePoolLen = poolLen;
@@ -4962,7 +5092,7 @@ void stepPadTable(const arr::QuarterCell& qc, bool isSplitChord, uint8_t beatInB
     }
 
     uint8_t pool[8];
-    buildChordPool(qc, g_arr.transpose, pool);
+    buildChordPool(qc, getEffectiveTranspose(isSplitChord), pool);
     uint8_t chordCnt = std::min<uint8_t>(3u, qc.count > 0 ? qc.count : 3u);
     // Main D 時最高音移高八度增加弦樂/銅管張力
     if (secIdx >= 3u && chordCnt >= 3u && pool[2] + 12 <= 84) {
@@ -5027,10 +5157,12 @@ void onBarBoundaryAdvance() {
             releaseAllArrangerTracks();
             g_arr.curSection = arr::SEC_INTRO;
             g_arr.specialBarIdx = 0;
+            g_arr.specialBeatInBar = 0;
         } else if (nextS == arr::SEC_ENDING) {
             releaseAllArrangerTracks();
             g_arr.curSection = arr::SEC_ENDING;
             g_arr.specialBarIdx = 0;
+            g_arr.specialBeatInBar = 0;
         } else if (nextS == arr::SEC_BREAK) {
             releaseAllArrangerTracks();
             g_arr.curSection = arr::SEC_BREAK;
@@ -5116,7 +5248,8 @@ void processOneTick() {
     // 2. 遞減各軌 Gate 並自動送出 NoteOff
     tickTrackGates();
 
-    uint8_t beatInBar = static_cast<uint8_t>(g_arr.curQuarter & 3u);
+    bool isSpecialSec = (g_arr.curSection == arr::SEC_INTRO || g_arr.curSection == arr::SEC_ENDING);
+    uint8_t beatInBar = isSpecialSec ? g_arr.specialBeatInBar : static_cast<uint8_t>(g_arr.curQuarter & 3u);
 
     // 2.1 AUTO 模式：小節起點檢查 Intro->主歌整小節提示過門 與 Outro 自動轉進 Ending
     if (g_arr.curSection >= arr::SEC_MAIN_A && g_arr.curSection <= arr::SEC_MAIN_D &&
@@ -5131,12 +5264,14 @@ void processOneTick() {
                 g_arr.savedBpmBeforeEnding = g_arr.bpm;
                 g_arr.curSection = arr::SEC_ENDING;
                 g_arr.specialBarIdx = 0;
-                g_arr.curQuarter = 0;
+                g_arr.specialBeatInBar = 0;
                 g_arr.fillActive = false;
                 g_arr.fullBarFill = false;
                 g_arr.crashNextBeat1 = true;
                 releaseAllArrangerTracks();
                 setPadFeedback("AUTO ENDING...");
+                isSpecialSec = true;
+                beatInBar = 0u;
             }
         }
 
@@ -5212,7 +5347,7 @@ void processOneTick() {
             uint8_t sBar = static_cast<uint8_t>(beatInBar * 3u + static_cast<uint8_t>(triSub)); // 0..11
             stepDrumsTable(sBar, beatInBar, secIdx);
             if (!useOrigBass)  stepBassTable(qc, isSplitChord, sBar, beatInBar, secIdx);
-            if (!useOrigChord) stepKeysTable(qc, sBar, static_cast<uint8_t>(triSub), secIdx);
+            if (!useOrigChord) stepKeysTable(qc, isSplitChord, sBar, static_cast<uint8_t>(triSub), secIdx);
             if (triSub == 0)   stepPadTable(qc, isSplitChord, beatInBar, secIdx);
             g_arr.totalSteps++;
         }
@@ -5227,7 +5362,7 @@ void processOneTick() {
             uint8_t sBar = static_cast<uint8_t>(beatInBar * 4u + static_cast<uint8_t>(subIdx)); // 0..15
             stepDrumsTable(sBar, beatInBar, secIdx);
             if (!useOrigBass)  stepBassTable(qc, isSplitChord, sBar, beatInBar, secIdx);
-            if (!useOrigChord) stepKeysTable(qc, sBar, static_cast<uint8_t>(subIdx), secIdx);
+            if (!useOrigChord) stepKeysTable(qc, isSplitChord, sBar, static_cast<uint8_t>(subIdx), secIdx);
             if (subIdx == 0)   stepPadTable(qc, isSplitChord, beatInBar, secIdx);
             g_arr.totalSteps++;
         }
@@ -5239,10 +5374,9 @@ void processOneTick() {
         g_arr.tickInBeat = 0;
         bool barDone = (beatInBar == 3u);
 
-        if (g_arr.curSection == arr::SEC_INTRO || g_arr.curSection == arr::SEC_ENDING) {
-            // Intro 與 Ending 不消耗歌曲進度，只推進自身 0..3 拍指標
-            g_arr.curQuarter = (g_arr.curQuarter & ~3u) | ((beatInBar + 1u) & 3u);
-            if (barDone) g_arr.curQuarter = 0;
+        if (isSpecialSec) {
+            // Intro 與 Ending 使用獨立拍指標，完整保留歌曲 curQuarter 進度
+            g_arr.specialBeatInBar = static_cast<uint8_t>((g_arr.specialBeatInBar + 1u) & 3u);
         } else if (g_song.totalQuarters > 0) {
             uint16_t nextQ = g_arr.curQuarter + 1u;
             if (g_arr.loopMode != arr::LOOP_OFF) {
@@ -5265,6 +5399,8 @@ void startPlayback(bool withIntro) {
     if (g_arr.playing) return;
     g_arr.tickInBeat = 0;
     g_arr.totalSteps = 0;
+    g_arr.arpStepCounter = 0;
+    g_arr.specialBeatInBar = 0;
     g_arr.expectedSongPos = 0xFFFFu;
     g_arr.pendingSection = arr::SEC_NONE;
     g_arr.fillActive = false;
@@ -5283,6 +5419,7 @@ void startPlayback(bool withIntro) {
         g_arr.curQuarter = 0;
         g_arr.curSection = arr::SEC_INTRO;
         g_arr.specialBarIdx = 0;
+        g_arr.specialBeatInBar = 0;
         g_arr.curRole = arr::ROLE_INTRO;
     } else {
         // 預設直接從當前小節起點進歌（按 Space 不強迫跑前奏）
@@ -5331,7 +5468,7 @@ void stopPlayback() {
 uint16_t getEffectiveBpm() {
     uint16_t b = g_arr.bpm ? g_arr.bpm : 120u;
     if (g_arr.curSection == arr::SEC_ENDING) {
-        uint8_t beat = static_cast<uint8_t>(g_arr.curQuarter & 3u);
+        uint8_t beat = g_arr.specialBeatInBar;
         uint16_t pct = 100u;
         if (g_arr.specialBarIdx == 1u) pct = static_cast<uint16_t>(95u - beat * 5u);
         else if (g_arr.specialBarIdx >= 2u) pct = 78u;
@@ -5343,7 +5480,7 @@ uint16_t getEffectiveBpm() {
 void updateScheduler() {
     if (!g_arr.playing) return;
     uint64_t nowUs = static_cast<uint64_t>(esp_timer_get_time());
-    uint64_t usPerTick = (60000000ULL / getEffectiveBpm()) / 24ULL;
+    uint64_t usPerTick = 60000000ULL / (static_cast<uint64_t>(getEffectiveBpm()) * 24ULL);
     if (usPerTick < 5000ULL) usPerTick = 5000ULL;
 
     int catchup = 0;
@@ -5630,6 +5767,7 @@ void savePrefs() {
     prefs.putBool("faderCc", midiout::g_faderCcEnabled);
     prefs.putBool("padCtrl", midiout::g_padCtrlEnabled);
     prefs.putUChar("spkVol", spksynth::getVolumePct());
+    prefs.putUChar("style", static_cast<uint8_t>(engine::g_arr.style));
     prefs.end();
 }
 
@@ -5650,6 +5788,8 @@ void loadPrefs() {
     midiout::g_padCtrlEnabled = prefs.getBool("padCtrl", true);
     uint8_t sv = prefs.getUChar("spkVol", 85);
     if (sv >= 25 && sv <= 100) spksynth::setVolumePct(sv);
+    uint8_t st = prefs.getUChar("style", static_cast<uint8_t>(arr::STYLE_CITY_POP));
+    if (st < arr::STYLE_COUNT) engine::g_arr.style = static_cast<arr::AccompStyle>(st);
     prefs.end();
 }
 
@@ -5707,6 +5847,8 @@ void loadSelectedSong(int idx) {
         midiparse::loadDemoSong(e.demoIdx, engine::g_song);
         engine::g_arr.bpm = engine::g_song.bpm;
         engine::g_arr.curQuarter = 0;
+        engine::g_arr.specialBeatInBar = 0;
+        engine::g_arr.arpStepCounter = 0;
         engine::g_arr.loopMode = arr::LOOP_OFF;
         engine::g_arr.useSongTracks = false;
         engine::g_arr.expectedSongPos = 0xFFFFu;
@@ -5746,6 +5888,8 @@ void loadSelectedSong(int idx) {
                           (engine::g_song.trkEvtCount[arr::SONG_TRK_MELODY] > 0);
             engine::g_arr.bpm = engine::g_song.bpm;
             engine::g_arr.curQuarter = 0;
+            engine::g_arr.specialBeatInBar = 0;
+            engine::g_arr.arpStepCounter = 0;
             engine::g_arr.loopMode = arr::LOOP_OFF;
             engine::g_arr.useSongTracks = hasOrigBC;
             engine::g_arr.expectedSongPos = 0xFFFFu;
@@ -6038,8 +6182,10 @@ void handleKey(char c, bool fn, bool trigEnter, bool trigDel, bool trigTab,
                 engine::g_arr.style = chosen;
                 midiout::applyStyleAndPatches(engine::g_arr.style, engine::g_arr.soloPatchIdx);
                 styleMenuOpen = false;
+                engGuard.release();
+                savePrefs();
                 char msg[40];
-                snprintf(msg, sizeof(msg), "Style: %s", arr::STYLE_PATCHES[engine::g_arr.style].name);
+                snprintf(msg, sizeof(msg), "Style: %s", arr::STYLE_PATCHES[chosen].name);
                 setStatus(msg);
                 return;
             }
@@ -6088,15 +6234,15 @@ void handleKey(char c, bool fn, bool trigEnter, bool trigDel, bool trigTab,
             if (msg[0]) setStatus(msg);
             return;
         }
-        // BPM 調整：- / = （按住 Fn 則 +-5）
+        // BPM 調整：- / = （單按 +-1 精準微調，按住 Fn 則 +-5）
         if (c == '-' || c == '_') {
-            int step = fn ? 5 : 2;
+            int step = fn ? 5 : 1;
             int nb = static_cast<int>(engine::g_arr.bpm) - step;
             engine::g_arr.bpm = static_cast<uint16_t>(nb < 40 ? 40 : nb);
             return;
         }
         if (c == '=' || c == '+') {
-            int step = fn ? 5 : 2;
+            int step = fn ? 5 : 1;
             int nb = static_cast<int>(engine::g_arr.bpm) + step;
             engine::g_arr.bpm = static_cast<uint16_t>(nb > 240 ? 240 : nb);
             return;
@@ -6404,7 +6550,106 @@ void pollKeyboard() {
     prevFnEsc = fnEsc;
 }
 
-void drawHeader() {
+struct UiSnapshot {
+    bool playing;
+    uint16_t effectiveBpm;
+    int8_t transpose;
+    int8_t effectiveTranspose;
+    arr::AccompStyle style;
+    arr::KeysMode keysMode;
+    arr::ArpShape arpShape;
+    arr::KeyRouteMode routeMode;
+    arr::InputSourceMode inputSrc;
+    uint8_t soloPatchIdx;
+    uint8_t splitNote;
+    bool kbdFollowTranspose;
+    bool muteDrum, muteBass, muteKeys, mutePad;
+    bool useSongTracks;
+    bool guideMelodyOn;
+    arr::LoopMode loopMode;
+    uint16_t loopStartQ, loopEndQ;
+    bool autoSection;
+    arr::SectionState curSection;
+    arr::SectionState manualMainSection;
+    arr::SectionState pendingSection;
+    uint8_t specialBarIdx;
+    uint8_t specialBeatInBar;
+    bool fillActive;
+    uint16_t curQuarter;
+    bool isSplit;
+    arr::QuarterCell activeCell;
+    arr::QuarterCell specialCells[4];
+    uint32_t flashDrumMs, flashBassMs, flashKeysMs, flashPadMs, flashGuideMs;
+    char lastKeyDisp[12];
+    uint8_t lastFaderIdx;
+    uint8_t lastFaderVal;
+    uint32_t lastFaderMs;
+    char padEventMsg[32];
+    uint32_t padEventUntilMs;
+    uint8_t faderVol[4];
+    uint8_t mfChannel;
+};
+
+void captureUiSnapshot(UiSnapshot& snap) {
+    engine::lock();
+    const auto& a = engine::g_arr;
+    snap.playing = a.playing;
+    snap.effectiveBpm = engine::getEffectiveBpm();
+    snap.transpose = a.transpose;
+    snap.style = a.style;
+    snap.keysMode = a.keysMode;
+    snap.arpShape = a.arpShape;
+    snap.routeMode = a.routeMode;
+    snap.inputSrc = a.inputSrc;
+    snap.soloPatchIdx = a.soloPatchIdx;
+    snap.splitNote = a.splitNote;
+    snap.kbdFollowTranspose = a.kbdFollowTranspose;
+    snap.muteDrum = a.muteDrum;
+    snap.muteBass = a.muteBass;
+    snap.muteKeys = a.muteKeys;
+    snap.mutePad = a.mutePad;
+    snap.useSongTracks = a.useSongTracks;
+    snap.guideMelodyOn = a.guideMelodyOn;
+    snap.loopMode = a.loopMode;
+    snap.loopStartQ = a.loopStartQ;
+    snap.loopEndQ = a.loopEndQ;
+    snap.autoSection = a.autoSection;
+    snap.curSection = a.curSection;
+    snap.manualMainSection = a.manualMainSection;
+    snap.pendingSection = a.pendingSection;
+    snap.specialBarIdx = a.specialBarIdx;
+    snap.specialBeatInBar = a.specialBeatInBar;
+    snap.fillActive = a.fillActive;
+    snap.curQuarter = a.curQuarter;
+
+    bool isSplit = false;
+    arr::QuarterCell scratch;
+    snap.activeCell = engine::getActiveCell(isSplit, scratch);
+    snap.isSplit = isSplit;
+    snap.effectiveTranspose = engine::getEffectiveTranspose(isSplit);
+    if (a.curSection == arr::SEC_INTRO) {
+        for (uint8_t b = 0; b < 4u; b++) snap.specialCells[b] = engine::getIntroOrEndingCell(true, b, 0);
+    } else if (a.curSection == arr::SEC_ENDING) {
+        for (uint8_t b = 0; b < 3u; b++) snap.specialCells[b] = engine::getIntroOrEndingCell(false, b, 0);
+    }
+
+    snap.flashDrumMs = a.flashDrumMs;
+    snap.flashBassMs = a.flashBassMs;
+    snap.flashKeysMs = a.flashKeysMs;
+    snap.flashPadMs = a.flashPadMs;
+    snap.flashGuideMs = a.flashGuideMs;
+    memcpy(snap.lastKeyDisp, a.lastKeyDisp, sizeof(snap.lastKeyDisp));
+    snap.lastFaderIdx = a.lastFaderIdx;
+    snap.lastFaderVal = a.lastFaderVal;
+    snap.lastFaderMs = a.lastFaderMs;
+    memcpy(snap.padEventMsg, a.padEventMsg, sizeof(snap.padEventMsg));
+    snap.padEventUntilMs = a.padEventUntilMs;
+    memcpy(snap.faderVol, midiout::g_faderVol, sizeof(snap.faderVol));
+    snap.mfChannel = midiout::g_mfChannel;
+    engine::unlock();
+}
+
+void drawHeader(const UiSnapshot& snap) {
     canvas.fillRect(0, 0, 240, 17, COL_SURF);
     const char* tabs[3] = { "1:LIVE", "2:FILE", "3:SET" };
     int x = 3;
@@ -6419,13 +6664,13 @@ void drawHeader() {
     }
 
     // 連線、鍵盤路由與內置喇叭練習燈號 (x=138..237 共三顆緊湊膠囊)
-    bool conn = (engine::g_arr.inputSrc == arr::IN_BLE_MIDI) ? livein::g_bleConnected : livein::g_usb.connected;
-    bool busy = (engine::g_arr.inputSrc == arr::IN_BLE_MIDI) && (livein::g_bleScanning || livein::g_bleConnecting);
+    bool conn = (snap.inputSrc == arr::IN_BLE_MIDI) ? livein::g_bleConnected : livein::g_usb.connected;
+    bool busy = (snap.inputSrc == arr::IN_BLE_MIDI) && (livein::g_bleScanning || livein::g_bleConnecting);
     uint16_t badgeCol = conn ? COL_GREEN : (busy ? COL_YELLOW : COL_RAISE);
     uint16_t txtCol = (conn || busy) ? COL_BG : COL_DIM;
 
     char linkTxt[10];
-    if (engine::g_arr.inputSrc == arr::IN_BLE_MIDI) {
+    if (snap.inputSrc == arr::IN_BLE_MIDI) {
         if (livein::g_bleConnected) snprintf(linkTxt, sizeof(linkTxt), "BLE");
         else if (busy) snprintf(linkTxt, sizeof(linkTxt), "BL.");
         else snprintf(linkTxt, sizeof(linkTxt), "BL-");
@@ -6437,14 +6682,14 @@ void drawHeader() {
     canvas.drawString(linkTxt, 145, 5);
 
     char rtTxt[12];
-    bool fullBand = (engine::g_arr.routeMode == arr::ROUTE_FULL_BAND);
+    bool fullBand = (snap.routeMode == arr::ROUTE_FULL_BAND);
     if (fullBand) {
         snprintf(rtTxt, sizeof(rtTxt), "FULL");
-    } else if (engine::g_arr.routeMode == arr::ROUTE_MF_ONLY) {
-        snprintf(rtTxt, sizeof(rtTxt), "MF%u", static_cast<unsigned>(midiout::g_mfChannel + 1u));
-    } else if (engine::g_arr.routeMode == arr::ROUTE_SAM_SOLO) {
+    } else if (snap.routeMode == arr::ROUTE_MF_ONLY) {
+        snprintf(rtTxt, sizeof(rtTxt), "MF%u", static_cast<unsigned>(snap.mfChannel + 1u));
+    } else if (snap.routeMode == arr::ROUTE_SAM_SOLO) {
         snprintf(rtTxt, sizeof(rtTxt), "SAM4");
-    } else if (engine::g_arr.routeMode == arr::ROUTE_LAYER) {
+    } else if (snap.routeMode == arr::ROUTE_LAYER) {
         snprintf(rtTxt, sizeof(rtTxt), "LYR");
     } else {
         snprintf(rtTxt, sizeof(rtTxt), "SPLT");
@@ -6463,7 +6708,7 @@ void drawHeader() {
     canvas.drawString("SPK", 212, 5);
 }
 
-void drawStyleMenuOverlay() {
+void drawStyleMenuOverlay(const UiSnapshot& snap) {
     canvas.fillRoundRect(8, 19, 224, 105, 5, COL_SURF);
     canvas.drawRoundRect(8, 19, 224, 105, 5, COL_ACCENT);
 
@@ -6486,7 +6731,7 @@ void drawStyleMenuOverlay() {
         if (idx >= cnt) break;
         arr::AccompStyle st = styleAtMenuIndex(idx);
         bool sel = (idx == styleMenuSel);
-        bool cur = (st == engine::g_arr.style);
+        bool cur = (st == snap.style);
         uint16_t bg = sel ? COL_ACCENT : COL_RAISE;
         uint16_t fg = sel ? COL_BG : (cur ? COL_GREEN : COL_TEXT);
         uint16_t subFg = sel ? COL_BG : COL_DIM;
@@ -6507,45 +6752,45 @@ void drawStyleMenuOverlay() {
     canvas.drawString("[;/ .]Mv [A]All/Simp [S/Del]Close", 16, 113);
 }
 
-uint16_t advanceSongQuarter(uint16_t q) {
+uint16_t advanceSongQuarter(uint16_t q, const UiSnapshot& snap) {
     if (engine::g_song.totalQuarters == 0) return 0;
     uint16_t nextQ = q + 1u;
-    if (engine::g_arr.loopMode != arr::LOOP_OFF) {
-        uint16_t endQ = std::min<uint16_t>(engine::g_song.totalQuarters, engine::g_arr.loopEndQ);
-        if (nextQ >= endQ || nextQ < engine::g_arr.loopStartQ) {
-            nextQ = (engine::g_arr.loopStartQ < engine::g_song.totalQuarters) ? engine::g_arr.loopStartQ : 0u;
+    if (snap.loopMode != arr::LOOP_OFF) {
+        uint16_t endQ = std::min<uint16_t>(engine::g_song.totalQuarters, snap.loopEndQ);
+        if (nextQ >= endQ || nextQ < snap.loopStartQ) {
+            nextQ = (snap.loopStartQ < engine::g_song.totalQuarters) ? snap.loopStartQ : 0u;
         }
     }
     if (nextQ >= engine::g_song.totalQuarters) nextQ = 0;
     return nextQ;
 }
 
-uint16_t measureChordSpan(uint16_t startQ, uint16_t scanLimit, const arr::QuarterCell& refQc) {
+uint16_t measureChordSpan(uint16_t startQ, uint16_t scanLimit, const arr::QuarterCell& refQc, const UiSnapshot& snap) {
     if (engine::g_song.totalQuarters == 0 || scanLimit == 0) return 0;
     uint16_t q = startQ;
     for (uint16_t s = 1; s <= scanLimit; s++) {
-        q = advanceSongQuarter(q);
+        q = advanceSongQuarter(q, snap);
         const arr::QuarterCell& nq = engine::g_song.qCells[q];
-        if (nq.count > 0 && (nq.rootPc != refQc.rootPc || nq.qual != refQc.qual)) {
+        if (nq.count > 0 && !arr::isSameChordCell(nq, refQc)) {
             return s;
         }
     }
     return scanLimit;
 }
 
-void drawLiveTab() {
-    bool isSplit = false;
-    arr::QuarterCell scratch;
-    const arr::QuarterCell& qc = engine::getActiveCell(isSplit, scratch);
-    uint16_t curBar = (engine::g_song.totalQuarters > 0) ? (engine::g_arr.curQuarter / 4u) : 0;
-    uint8_t beatInBar = static_cast<uint8_t>(engine::g_arr.curQuarter & 3u);
+void drawLiveTab(const UiSnapshot& snap) {
+    bool isSplit = snap.isSplit;
+    const arr::QuarterCell& qc = snap.activeCell;
+    uint16_t curBar = (engine::g_song.totalQuarters > 0) ? (snap.curQuarter / 4u) : 0;
+    bool isSpecialSec = (snap.curSection == arr::SEC_INTRO || snap.curSection == arr::SEC_ENDING);
+    uint8_t beatInBar = isSpecialSec ? snap.specialBeatInBar : static_cast<uint8_t>(snap.curQuarter & 3u);
 
     // 曲名、即時 MIDI Marker 段落膠囊（倒數 1 小節轉段時反白預告下一段）
     const char* activeCueLbl = nullptr;
     const char* nextCueLbl = nullptr;
     bool upcomingSecChange = false;
     if (engine::g_song.cueCount > 0 && engine::g_song.totalQuarters > 0) {
-        uint16_t cq = engine::g_arr.curQuarter % engine::g_song.totalQuarters;
+        uint16_t cq = snap.curQuarter % engine::g_song.totalQuarters;
         for (uint8_t ci = 0; ci < engine::g_song.cueCount; ci++) {
             if (engine::g_song.cues[ci].startQ <= cq) {
                 activeCueLbl = engine::g_song.cues[ci].label;
@@ -6563,8 +6808,8 @@ void drawLiveTab() {
     }
 
     canvas.setTextSize(1);
-    canvas.setTextColor(engine::g_arr.playing ? COL_GREEN : COL_DIM, COL_BG);
-    canvas.drawString(engine::g_arr.playing ? ">" : "=", 4, 21);
+    canvas.setTextColor(snap.playing ? COL_GREEN : COL_DIM, COL_BG);
+    canvas.drawString(snap.playing ? ">" : "=", 4, 21);
     canvas.setTextColor(COL_TEXT, COL_BG);
     char shortTitle[26];
     if (upcomingSecChange && nextCueLbl && nextCueLbl[0]) {
@@ -6593,16 +6838,17 @@ void drawLiveTab() {
     if (isSplit) {
         canvas.drawString("HAND", 204, 21);
     } else {
-        canvas.drawString(engine::g_arr.lastKeyDisp, 208, 21);
+        canvas.drawString(snap.lastKeyDisp, 208, 21);
     }
 
     // 中央和弦提詞大面板
     canvas.fillRoundRect(4, 32, 232, 48, 5, COL_SURF);
-    canvas.drawRoundRect(4, 32, 232, 48, 5, engine::g_arr.playing ? COL_ACCENT : COL_RAISE);
+    canvas.drawRoundRect(4, 32, 232, 48, 5, snap.playing ? COL_ACCENT : COL_RAISE);
 
     char curChord[16] = "--";
     if (qc.count > 0) {
-        arr::formatChordName(qc.rootPc, qc.qual, engine::g_arr.transpose, curChord, sizeof(curChord));
+        arr::formatChordName(qc.rootPc, qc.qual, snap.effectiveTranspose, curChord, sizeof(curChord),
+                             arr::getSlashBassPc(qc));
     }
 
     // 計算「當前和弦剩餘拍數倒數」與「下一和弦名稱＋總拍數」
@@ -6611,23 +6857,24 @@ void drawLiveTab() {
     uint16_t curBeatsLeft = 0;
     uint16_t nextBeatsTotal = 0;
 
-    uint16_t songScanLimit = (engine::g_arr.loopMode != arr::LOOP_OFF && engine::g_arr.loopEndQ > engine::g_arr.loopStartQ)
-                           ? std::min<uint16_t>(static_cast<uint16_t>(engine::g_arr.loopEndQ - engine::g_arr.loopStartQ),
+    uint16_t songScanLimit = (snap.loopMode != arr::LOOP_OFF && snap.loopEndQ > snap.loopStartQ)
+                           ? std::min<uint16_t>(static_cast<uint16_t>(snap.loopEndQ - snap.loopStartQ),
                                                 engine::g_song.totalQuarters)
                            : engine::g_song.totalQuarters;
 
-    if (engine::g_arr.curSection == arr::SEC_INTRO) {
+    if (snap.curSection == arr::SEC_INTRO) {
         curBeatsLeft = static_cast<uint16_t>(4u - beatInBar);
         bool foundNext = false;
-        for (uint8_t b = engine::g_arr.specialBarIdx + 1u; b < 4u; b++) {
-            arr::QuarterCell iq = engine::getIntroOrEndingCell(true, b, 0);
-            if (iq.rootPc != qc.rootPc || iq.qual != qc.qual) {
-                arr::formatChordName(iq.rootPc, iq.qual, engine::g_arr.transpose, nextChord, sizeof(nextChord));
+        for (uint8_t b = snap.specialBarIdx + 1u; b < 4u; b++) {
+            const arr::QuarterCell& iq = snap.specialCells[b];
+            if (!arr::isSameChordCell(iq, qc)) {
+                arr::formatChordName(iq.rootPc, iq.qual, snap.effectiveTranspose, nextChord, sizeof(nextChord),
+                                     arr::getSlashBassPc(iq));
                 nextIsChord = true;
                 nextBeatsTotal = 4u;
                 if (b + 1u < 4u) {
-                    arr::QuarterCell iq2 = engine::getIntroOrEndingCell(true, b + 1u, 0);
-                    if (iq2.rootPc == iq.rootPc && iq2.qual == iq.qual) nextBeatsTotal = 8u;
+                    const arr::QuarterCell& iq2 = snap.specialCells[b + 1u];
+                    if (arr::isSameChordCell(iq2, iq)) nextBeatsTotal = 8u;
                 }
                 foundNext = true;
                 break;
@@ -6635,20 +6882,23 @@ void drawLiveTab() {
             curBeatsLeft += 4u;
         }
         if (!foundNext) {
-            if (engine::g_song.totalQuarters > 0 && engine::g_song.qCells[0].count > 0) {
-                const arr::QuarterCell& b1 = engine::g_song.qCells[0];
-                arr::formatChordName(b1.rootPc, b1.qual, engine::g_arr.transpose, nextChord, sizeof(nextChord));
+            uint16_t resumeQ = (engine::g_song.totalQuarters > 0) ? (snap.curQuarter % engine::g_song.totalQuarters) : 0u;
+            if (engine::g_song.totalQuarters > 0 && engine::g_song.qCells[resumeQ].count > 0) {
+                const arr::QuarterCell& b1 = engine::g_song.qCells[resumeQ];
+                arr::formatChordName(b1.rootPc, b1.qual, snap.transpose, nextChord, sizeof(nextChord),
+                                     arr::getSlashBassPc(b1));
                 nextIsChord = true;
-                nextBeatsTotal = measureChordSpan(0, songScanLimit, b1);
+                nextBeatsTotal = measureChordSpan(resumeQ, songScanLimit, b1, snap);
             } else {
                 snprintf(nextChord, sizeof(nextChord), "BAR1");
             }
         }
-    } else if (engine::g_arr.curSection == arr::SEC_ENDING) {
+    } else if (snap.curSection == arr::SEC_ENDING) {
         curBeatsLeft = static_cast<uint16_t>(4u - beatInBar);
-        if (engine::g_arr.specialBarIdx < 2u) {
-            arr::QuarterCell eq = engine::getIntroOrEndingCell(false, engine::g_arr.specialBarIdx + 1u, 0);
-            arr::formatChordName(eq.rootPc, eq.qual, engine::g_arr.transpose, nextChord, sizeof(nextChord));
+        if (snap.specialBarIdx < 2u) {
+            const arr::QuarterCell& eq = snap.specialCells[snap.specialBarIdx + 1u];
+            arr::formatChordName(eq.rootPc, eq.qual, snap.effectiveTranspose, nextChord, sizeof(nextChord),
+                                 arr::getSlashBassPc(eq));
             nextIsChord = true;
             nextBeatsTotal = 4u;
         } else {
@@ -6657,16 +6907,17 @@ void drawLiveTab() {
     } else if (isSplit) {
         snprintf(nextChord, sizeof(nextChord), "LIVE");
     } else if (engine::g_song.totalQuarters > 0 && songScanLimit > 0) {
-        uint16_t q = engine::g_arr.curQuarter % engine::g_song.totalQuarters;
+        uint16_t q = snap.curQuarter % engine::g_song.totalQuarters;
         bool found = false;
         for (uint16_t step = 1; step <= songScanLimit; step++) {
-            q = advanceSongQuarter(q);
+            q = advanceSongQuarter(q, snap);
             const arr::QuarterCell& nq = engine::g_song.qCells[q];
-            if (nq.count > 0 && (nq.rootPc != qc.rootPc || nq.qual != qc.qual)) {
+            if (nq.count > 0 && !arr::isSameChordCell(nq, qc)) {
                 curBeatsLeft = step;
-                arr::formatChordName(nq.rootPc, nq.qual, engine::g_arr.transpose, nextChord, sizeof(nextChord));
+                arr::formatChordName(nq.rootPc, nq.qual, snap.transpose, nextChord, sizeof(nextChord),
+                                     arr::getSlashBassPc(nq));
                 nextIsChord = true;
-                nextBeatsTotal = measureChordSpan(q, songScanLimit, nq);
+                nextBeatsTotal = measureChordSpan(q, songScanLimit, nq, snap);
                 found = true;
                 break;
             }
@@ -6676,7 +6927,7 @@ void drawLiveTab() {
         }
     }
 
-    // 左半欄 (x=8..125)：當前和弦（大字根音 + 下標性質）+ 倒數拍數徽章
+    // 左半欄 (x=8..125)：當前和弦（大字根音 + 下標性質/轉位）+ 倒數拍數徽章
     int chordEndX = 8;
     if (curChord[0] != '-' && curChord[0] != '\0') {
         int rootLen = (curChord[1] == '#') ? 2 : 1;
@@ -6687,11 +6938,15 @@ void drawLiveTab() {
         canvas.drawString(rootBuf, 8, 43);
         int sufX = 8 + rootLen * 18;
         const char* suf = curChord + rootLen;
-        if (suf[0]) {
-            canvas.setTextSize(2);
-            canvas.drawString(suf, sufX, 50);
+        size_t sufLen = strlen(suf);
+        if (sufLen > 0) {
+            bool compactSuf = (sufLen > 4u || (rootLen == 2 && sufLen > 3u));
+            canvas.setTextSize(compactSuf ? 1 : 2);
+            canvas.drawString(suf, sufX, compactSuf ? 55 : 50);
+            chordEndX = sufX + static_cast<int>(sufLen) * (compactSuf ? 6 : 12);
+        } else {
+            chordEndX = sufX;
         }
-        chordEndX = sufX + static_cast<int>(strlen(suf)) * 12;
     } else {
         canvas.setTextSize(3);
         canvas.setTextColor(COL_DIM, COL_SURF);
@@ -6711,9 +6966,9 @@ void drawLiveTab() {
         uint16_t pillBg = COL_RAISE;
         uint16_t pillFg = COL_CYAN;
         uint16_t pillBorder = COL_CYAN;
-        if (engine::g_arr.playing && curBeatsLeft == 1u) {
+        if (snap.playing && curBeatsLeft == 1u) {
             pillBg = COL_RED; pillFg = COL_BG; pillBorder = COL_RED;
-        } else if (engine::g_arr.playing && curBeatsLeft == 2u) {
+        } else if (snap.playing && curBeatsLeft == 2u) {
             pillBg = COL_YELLOW; pillFg = COL_BG; pillBorder = COL_YELLOW;
         }
         canvas.fillRoundRect(pillX, 46, pillW, 20, 3, pillBg);
@@ -6781,39 +7036,49 @@ void drawLiveTab() {
     }
 
     // Genos2 段落狀態徽章 (S-LP / 4-LP / INTRO / MAIN A-D / BREAK / END / FILL)
-    if (engine::g_arr.loopMode != arr::LOOP_OFF) {
-        bool isSecLp = (engine::g_arr.loopMode == arr::LOOP_SECTION);
+    if (snap.loopMode != arr::LOOP_OFF) {
+        bool isSecLp = (snap.loopMode == arr::LOOP_SECTION);
         uint16_t lpBg = isSecLp ? COL_GREEN : COL_YELLOW;
         canvas.fillRoundRect(130, 68, 27, 10, 2, lpBg);
         canvas.setTextColor(COL_BG, lpBg);
         canvas.drawString(isSecLp ? "S-LP" : "4-LP", 132, 69);
     }
 
+    auto snapMainIdx = [&](arr::SectionState s) -> uint8_t {
+        if (s >= arr::SEC_MAIN_A && s <= arr::SEC_MAIN_D) {
+            return static_cast<uint8_t>(s - arr::SEC_MAIN_A);
+        }
+        if (snap.manualMainSection >= arr::SEC_MAIN_A && snap.manualMainSection <= arr::SEC_MAIN_D) {
+            return static_cast<uint8_t>(snap.manualMainSection - arr::SEC_MAIN_A);
+        }
+        return 0u;
+    };
+
     char secTxt[12] = "MN-A";
     uint16_t secCol = COL_CYAN;
-    if (engine::g_arr.curSection == arr::SEC_INTRO) {
-        snprintf(secTxt, sizeof(secTxt), "INT%u/4", static_cast<unsigned>(engine::g_arr.specialBarIdx + 1u));
+    if (snap.curSection == arr::SEC_INTRO) {
+        snprintf(secTxt, sizeof(secTxt), "INT%u/4", static_cast<unsigned>(snap.specialBarIdx + 1u));
         secCol = COL_CYAN;
-    } else if (engine::g_arr.curSection == arr::SEC_BREAK) {
+    } else if (snap.curSection == arr::SEC_BREAK) {
         snprintf(secTxt, sizeof(secTxt), "BREAK!");
         secCol = COL_YELLOW;
-    } else if (engine::g_arr.curSection == arr::SEC_ENDING) {
-        snprintf(secTxt, sizeof(secTxt), "END%u/3", static_cast<unsigned>(engine::g_arr.specialBarIdx + 1u));
+    } else if (snap.curSection == arr::SEC_ENDING) {
+        snprintf(secTxt, sizeof(secTxt), "END%u/3", static_cast<unsigned>(snap.specialBarIdx + 1u));
         secCol = COL_RED;
     } else {
-        uint8_t mIdx = engine::sectionToMainIdx(engine::g_arr.curSection);
+        uint8_t mIdx = snapMainIdx(snap.curSection);
         char curCh = static_cast<char>('A' + mIdx);
-        if (engine::g_arr.pendingSection >= arr::SEC_MAIN_A && engine::g_arr.pendingSection <= arr::SEC_MAIN_D) {
-            char nxtCh = static_cast<char>('A' + engine::sectionToMainIdx(engine::g_arr.pendingSection));
+        if (snap.pendingSection >= arr::SEC_MAIN_A && snap.pendingSection <= arr::SEC_MAIN_D) {
+            char nxtCh = static_cast<char>('A' + snapMainIdx(snap.pendingSection));
             snprintf(secTxt, sizeof(secTxt), "%c->%c", curCh, nxtCh);
-        } else if (engine::g_arr.pendingSection == arr::SEC_BREAK) {
+        } else if (snap.pendingSection == arr::SEC_BREAK) {
             snprintf(secTxt, sizeof(secTxt), "%c->BRK", curCh);
-        } else if (engine::g_arr.pendingSection == arr::SEC_ENDING) {
+        } else if (snap.pendingSection == arr::SEC_ENDING) {
             snprintf(secTxt, sizeof(secTxt), "%c->END", curCh);
-        } else if (engine::g_arr.pendingSection == arr::SEC_INTRO) {
+        } else if (snap.pendingSection == arr::SEC_INTRO) {
             snprintf(secTxt, sizeof(secTxt), "%c->INT", curCh);
         } else {
-            snprintf(secTxt, sizeof(secTxt), "%s-%c", engine::g_arr.autoSection ? "AU" : "MN", curCh);
+            snprintf(secTxt, sizeof(secTxt), "%s-%c", snap.autoSection ? "AU" : "MN", curCh);
         }
         static const uint16_t SEC_COLS[4] = { COL_CYAN, COL_GREEN, COL_ACCENT, COL_RED };
         secCol = SEC_COLS[mIdx & 3u];
@@ -6822,7 +7087,7 @@ void drawLiveTab() {
     canvas.setTextColor(COL_BG, secCol);
     canvas.drawString(secTxt, 162, 69);
 
-    if (engine::g_arr.fillActive) {
+    if (snap.fillActive) {
         canvas.fillRoundRect(204, 68, 28, 10, 2, COL_ACCENT);
         canvas.setTextColor(COL_BG, COL_ACCENT);
         canvas.drawString("FILL", 206, 69);
@@ -6832,31 +7097,31 @@ void drawLiveTab() {
     uint32_t now = millis();
     canvas.setTextSize(1);
     bool hasMel = (engine::g_song.trkEvtCount[arr::SONG_TRK_MELODY] > 0);
-    const char* gTxt = hasMel ? (engine::g_arr.guideMelodyOn ? "G:ON" : "G:OF") : "G:--";
+    const char* gTxt = hasMel ? (snap.guideMelodyOn ? "G:ON" : "G:OF") : "G:--";
     char midCol[8];
-    if (engine::g_arr.useSongTracks) {
+    if (snap.useSongTracks) {
         snprintf(midCol, sizeof(midCol), "BC:OR");
     } else {
-        snprintf(midCol, sizeof(midCol), "K:%-3s", arr::keysModeLabel(engine::g_arr.keysMode));
+        snprintf(midCol, sizeof(midCol), "K:%-3s", arr::keysModeLabel(snap.keysMode));
     }
     char row1[48];
     snprintf(row1, sizeof(row1), "S:%-6s %s %s BPM:%3u TR:%+d",
-             arr::STYLE_PATCHES[engine::g_arr.style].shortTag,
+             arr::STYLE_PATCHES[snap.style].shortTag,
              midCol,
-             hasMel ? gTxt : ((engine::g_arr.keysMode == arr::KEYS_COMP || engine::g_arr.useSongTracks) ? "    " : arr::arpShapeLabel(engine::g_arr.arpShape)),
-             static_cast<unsigned>(engine::getEffectiveBpm()),
-             static_cast<int>(engine::g_arr.transpose));
-    canvas.setTextColor((hasMel && engine::g_arr.guideMelodyOn && now < engine::g_arr.flashGuideMs) ? COL_CYAN : COL_TEXT, COL_BG);
+             hasMel ? gTxt : ((snap.keysMode == arr::KEYS_COMP || snap.useSongTracks) ? "    " : arr::arpShapeLabel(snap.arpShape)),
+             static_cast<unsigned>(snap.effectiveBpm),
+             static_cast<int>(snap.transpose));
+    canvas.setTextColor((hasMel && snap.guideMelodyOn && now < snap.flashGuideMs) ? COL_CYAN : COL_TEXT, COL_BG);
     canvas.drawString(row1, 4, 85);
 
     // 底部 5 軌混音燈條 (1:DRM / 2:BAS / 3:KEY / 4:PAD / G:MEL 含閃爍觸發指示與音量條)
     struct TrkBadge { const char* lbl; bool muted; bool flash; uint8_t vol; };
     TrkBadge tb[5] = {
-        { "1:DRM", engine::g_arr.muteDrum, now < engine::g_arr.flashDrumMs, midiout::g_faderVol[0] },
-        { "2:BAS", engine::g_arr.muteBass, now < engine::g_arr.flashBassMs, midiout::g_faderVol[1] },
-        { "3:KEY", engine::g_arr.muteKeys, now < engine::g_arr.flashKeysMs, midiout::g_faderVol[2] },
-        { "4:PAD", engine::g_arr.mutePad,  now < engine::g_arr.flashPadMs,  midiout::g_faderVol[3] },
-        { "G:MEL", (!hasMel || !engine::g_arr.guideMelodyOn), (hasMel && engine::g_arr.guideMelodyOn && now < engine::g_arr.flashGuideMs), static_cast<uint8_t>(hasMel ? 112u : 0u) }
+        { "1:DRM", snap.muteDrum, now < snap.flashDrumMs, snap.faderVol[0] },
+        { "2:BAS", snap.muteBass, now < snap.flashBassMs, snap.faderVol[1] },
+        { "3:KEY", snap.muteKeys, now < snap.flashKeysMs, snap.faderVol[2] },
+        { "4:PAD", snap.mutePad,  now < snap.flashPadMs,  snap.faderVol[3] },
+        { "G:MEL", (!hasMel || !snap.guideMelodyOn), (hasMel && snap.guideMelodyOn && now < snap.flashGuideMs), static_cast<uint8_t>(hasMel ? 112u : 0u) }
     };
     for (int i = 0; i < 5; i++) {
         int bx = 3 + i * 47;
@@ -6876,19 +7141,19 @@ void drawLiveTab() {
     }
 
     // 最底列：推桿即時數值、Pad 遙控回饋、提示訊息或快捷鍵速查
-    if (now < engine::g_arr.lastFaderMs && !(now < statusUntilMs && statusIsErr)) {
+    if (now < snap.lastFaderMs && !(now < statusUntilMs && statusIsErr)) {
         static const char* const F_NAMES[4] = { "1:DRM", "2:BAS", "3:KEY", "4:PAD" };
-        uint8_t idx = engine::g_arr.lastFaderIdx & 3u;
-        uint8_t val = engine::g_arr.lastFaderVal;
+        uint8_t idx = snap.lastFaderIdx & 3u;
+        uint8_t val = snap.lastFaderVal;
         int pct = (static_cast<int>(val) * 100 + 63) / 127;
         char fMsg[44];
         snprintf(fMsg, sizeof(fMsg), "Fader %s Vol: %u (%d%%)",
                  F_NAMES[idx], static_cast<unsigned>(val), pct);
         canvas.setTextColor(COL_CYAN, COL_BG);
         canvas.drawString(fMsg, 4, 121);
-    } else if (now < engine::g_arr.padEventUntilMs && engine::g_arr.padEventMsg[0]) {
+    } else if (now < snap.padEventUntilMs && snap.padEventMsg[0]) {
         canvas.setTextColor(COL_YELLOW, COL_BG);
-        canvas.drawString(engine::g_arr.padEventMsg, 4, 121);
+        canvas.drawString(snap.padEventMsg, 4, 121);
     } else if (now < statusUntilMs && statusBanner[0]) {
         canvas.setTextColor(statusIsErr ? COL_RED : COL_YELLOW, COL_BG);
         canvas.drawString(statusBanner, 4, 121);
@@ -6898,7 +7163,7 @@ void drawLiveTab() {
     }
 
     if (styleMenuOpen) {
-        drawStyleMenuOverlay();
+        drawStyleMenuOverlay(snap);
     }
 }
 
@@ -6935,7 +7200,7 @@ void drawFilesTab() {
     }
 }
 
-void drawSetupTab() {
+void drawSetupTab(const UiSnapshot& snap) {
     canvas.setTextSize(1);
     canvas.setTextColor(COL_ACCENT, COL_BG);
     char hdr[44];
@@ -6944,13 +7209,13 @@ void drawSetupTab() {
 
     char vals[SETUP_ROW_COUNT][24];
     snprintf(vals[0], sizeof(vals[0]), "%s",
-             (engine::g_arr.inputSrc == arr::IN_BLE_MIDI) ? livein::g_bleStatus : livein::g_usb.statusText);
-    snprintf(vals[1], sizeof(vals[1]), "Ch %u (SAM Mute)", static_cast<unsigned>(midiout::g_mfChannel + 1u));
-    snprintf(vals[2], sizeof(vals[2]), "%s", arr::SOLO_PATCHES[engine::g_arr.soloPatchIdx].name);
+             (snap.inputSrc == arr::IN_BLE_MIDI) ? livein::g_bleStatus : livein::g_usb.statusText);
+    snprintf(vals[1], sizeof(vals[1]), "Ch %u (SAM Mute)", static_cast<unsigned>(snap.mfChannel + 1u));
+    snprintf(vals[2], sizeof(vals[2]), "%s", arr::SOLO_PATCHES[snap.soloPatchIdx].name);
     char spName[8];
-    arr::formatMidiNoteName(engine::g_arr.splitNote, spName, sizeof(spName));
-    snprintf(vals[3], sizeof(vals[3]), "%s (%u)", spName, static_cast<unsigned>(engine::g_arr.splitNote));
-    snprintf(vals[4], sizeof(vals[4]), "%s", engine::g_arr.kbdFollowTranspose ? "ON" : "OFF");
+    arr::formatMidiNoteName(snap.splitNote, spName, sizeof(spName));
+    snprintf(vals[3], sizeof(vals[3]), "%s (%u)", spName, static_cast<unsigned>(snap.splitNote));
+    snprintf(vals[4], sizeof(vals[4]), "%s", snap.kbdFollowTranspose ? "ON" : "OFF");
     snprintf(vals[5], sizeof(vals[5]), "%u%%", static_cast<unsigned>(midiout::g_accompVolPct));
     snprintf(vals[6], sizeof(vals[6]), "%s (%u%%)",
              spksynth::isEnabled() ? "ON" : "OFF",
@@ -7005,13 +7270,14 @@ void drawSetupTab() {
 }
 
 void drawUI() {
-    engine::lock();
+    // 僅於微秒級快照期間短暫持鎖，其餘畫布繪製與 SPI 傳輸全程不鎖引擎
+    UiSnapshot snap;
+    captureUiSnapshot(snap);
     canvas.fillSprite(COL_BG);
-    drawHeader();
-    if (tab == TAB_LIVE) drawLiveTab();
+    drawHeader(snap);
+    if (tab == TAB_LIVE) drawLiveTab(snap);
     else if (tab == TAB_FILES) drawFilesTab();
-    else drawSetupTab();
-    engine::unlock();
+    else drawSetupTab(snap);
     canvas.pushSprite(0, 0);
     g_uiDirty = false;
 }

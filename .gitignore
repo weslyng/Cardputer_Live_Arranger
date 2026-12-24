@@ -3,11 +3,10 @@ build/
 .pio/
 .arduinoIDE/
 
-# 除錯與分割區二進位產物（保留根目錄預編譯燒錄檔 Cardputer_LiveArranger.bin）
+# 除錯與分割區二進位產物（預編譯韌體 .bin 改由 GitHub Actions 與 GitHub Releases 自動產出）
 *.elf
 *.map
 *.bin
-!Cardputer_LiveArranger.bin
 
 # 編輯器與作業系統暫存檔
 .vscode/

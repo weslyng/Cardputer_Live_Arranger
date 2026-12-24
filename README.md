@@ -1,8 +1,23 @@
-# Cardputer Live Arranger v1.5.2 (初代 Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
-# Cardputer Live Arranger v1.5.2 (Original Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
+# Cardputer Live Arranger v1.5.3 (初代 Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
+# Cardputer Live Arranger v1.5.3 (Original Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
 
 專為 **初代 M5Stack Cardputer (v1.0 / v1.1)** 設計的獨立 Live 伴奏工作站，採用 **Yamaha Genos2 段落狀態機＋FreeRTOS 高優先排程引擎**，無需電腦即可透過 **M5Stack Unit MIDI (U187 / SAM2695)** 同時驅動多軌伴奏音源與 **Arturia MicroFreak**，並透過 **BLE-MIDI（預設）或 USB-MIDI Host** 連接原廠韌體的 **M-VAVE SMK-37 Pro** 進行現場演奏。
 *A standalone live accompaniment workstation designed for the **original M5Stack Cardputer (v1.0 / v1.1)**. It uses a **Yamaha Genos2-style section state machine + high-priority FreeRTOS scheduling engine** to drive multi-track backing sounds via the **M5Stack Unit MIDI (U187 / SAM2695)** and the **Arturia MicroFreak** at the same time — no computer needed — and connects to an **M-VAVE SMK-37 Pro** (stock firmware) over **BLE-MIDI (default) or USB-MIDI Host** for live performance.*
+
+> [!TIP]
+> **預編譯韌體下載（GitHub Actions 自動編譯 / Prebuilt Firmware）**：
+> - **M5Launcher（MicroSD 載入 / App-only）**：[Cardputer_LiveArranger.bin](https://github.com/weslyng/Cardputer_Live_Arranger/releases/latest/download/Cardputer_LiveArranger.bin)
+> - **USB 完整刷機（`0x0` / M5Burner / ESP Web Tools）**：[Cardputer_LiveArranger_merged.bin](https://github.com/weslyng/Cardputer_Live_Arranger/releases/latest/download/Cardputer_LiveArranger_merged.bin)
+> - 所有歷史版本請見 [GitHub Releases](https://github.com/weslyng/Cardputer_Live_Arranger/releases)。
+
+### v1.5.3 DSP 音質修復、零漂移對拍、斜線和弦 Bass 與 GitHub Actions 自動編譯
+### v1.5.3 Practice Synth DSP Fixes, Drift-Free Sync, Slash-Chord Bass & CI Auto-Build
+- **內置喇叭練習引擎 (`spksynth`) 音質升級**：修復 ADSR 包絡線回跳造成的長音嗡嗡雜音並校正起音時間；修正 Pitch Bend 為標準 `±2` 半音；鈸類與牛鈴改採獨立 `phase2/inc2` 雙振盪器消除相位溢位爆音；修復開啟喇叭雙音提示音（C5 → G5）；聲部滿載時優先保護 Bass 與 Lead 不斷音。
+  *__Built-in speaker synth (`spksynth`) DSP upgrade__: fixed the ADSR sawtooth buzz on sustained notes and calibrated attack times; fixed Pitch Bend scaling to standard `±2` semitones; gave metallic drums/cowbell an independent `phase2/inc2` oscillator to eliminate wrap clicks; fixed the two-tone C5→G5 chime; added priority voice stealing so Pad/Keys yield before Bass/Lead.*
+- **排程精度、無鎖 UI 與舞台防呆**：將 UI 畫布繪製移出 `engine::lock()` 降低 MIDI Clock 抖動；SMF `.mid` 改以絕對時間量化消除切分和弦累積漂移；`Intro`/`Ending` 改採獨立拍指標不再覆寫歌曲進度；修復 `SPLIT` 模式移調一致性、三連音琶音重複音、SD 熱插拔重掃 (`SD.end()`) 與先放延音再 `All Notes Off`。
+  *__Tighter timing, lock-free UI & stage safety__: moved canvas rendering out of `engine::lock()` to cut MIDI Clock jitter; switched SMF chord quantization to absolute time to eliminate cumulative syncopation drift; preserved song bar position across `Intro`/`Ending`; fixed `SPLIT` transpose consistency, triplet arpeggio duplicates, SD hot-swap rescan (`SD.end()`), and `CC 64` before `CC 123` on `All Notes Off`.*
+- **斜線和弦轉位 Bass、Label 和弦音同步與手感微調**：解析並保留 `G/B`、`C/E`、`Dm7/G` 等斜線低音（舞台畫面同步顯示與移調，`stepBassTable` 依和弦根音算過門音避免撞音）；`CHORD_SRC_LABEL` 同步重建 Pad/Keys 和弦音；清理 `ARENA ROCK` Main C/D 鈸聲糊音；BPM 單按改為 **`±1`** 微調（`Fn` 維持 `±5`），並自動於 NVS 記憶上次使用的曲風。
+  *__Slash-chord bass, label voicing sync & UX polish__: parses and preserves slash bass (`G/B`, `C/E`, `Dm7/G`) in Bass playback and live chord display (while keeping 3rd/5th/7th chord tones in-key); syncs `CHORD_SRC_LABEL` chord notes for Pad/Keys; cleaned up `ARENA ROCK` Main C/D cymbal wash; changed normal BPM step to **`±1`** (`Fn` stays `±5`) and persisted the selected style to NVS.*
 
 ### v1.5.2 Solo 模式與 `.mid` 導唱靜音優化＋內置喇叭練習模式
 ### v1.5.2 Solo Mode, `.mid` Guide-Melody Muting & Built-in Speaker Practice Mode
@@ -180,7 +195,7 @@
 | `Space`（或 `1:LIVE` 按 `Enter`） / (or `Enter` in `1:LIVE`) | 全域 / LIVE Global / LIVE | 播放 / 停止伴奏（**直接從當前小節進歌**，同步送出 MIDI Clock）<br>*Play / stop (**starts from the current bar**, sends MIDI Clock)* |
 | **`;`** / **`.`** / `0` | `1:LIVE` | **升調 `+1`** / **降調 `-1`** / 移調歸零 (`-12..+12`)<br>*__Transpose up `+1`__ / __down `-1`__ / reset (`-12..+12`)* |
 | `,` / `/` | `1:LIVE` | 跳至上一個 / 下一個段落 Marker（無 Marker 時跳 +-4 小節）<br>*Jump to previous / next section Marker (±4 bars if none)* |
-| `-` / `=`（搭配 `Fn` 步進 `±5`） / (`Fn` = `±5` steps) | `1:LIVE` | 調整 BPM 速度 (`40..240`)<br>*Adjust BPM (`40..240`)* |
+| `-` / `=`（單按 `±1`，搭配 `Fn` 步進 `±5`） / (`±1`, `Fn` = `±5`) | `1:LIVE` | 調整 BPM 速度 (`40..240`)<br>*Adjust BPM (`40..240`)* |
 | `1` / `2` / `3` / `4` | `1:LIVE` | 即時靜音切換：`1:Drum` / `2:Bass` / `3:Keys` / `4:Pad`<br>*Toggle mute: `1:Drum` / `2:Bass` / `3:Keys` / `4:Pad`* |
 | `G` 或/or `Fn + 5` | `1:LIVE` | 即時靜音切換：`G:MEL`（Ch 4 `.mid` 導唱旋律軌）<br>*Toggle mute: `G:MEL` (Ch 4 `.mid` guide melody)* |
 | **`5` / `6` / `7` / `8`** | `1:LIVE` | 切換 **`Main A` / `Main B` / `Main C` / `Main D`**（含自動過門）<br>*Switch __`Main A` / `B` / `C` / `D`__ (with auto fill)* |
@@ -219,9 +234,13 @@
   *__Flash Size / Partition__: `8MB` / `default_8MB`*
 
 ```powershell
-# 於專案根目錄執行 / Run in the project root folder
-arduino-cli compile --fqbn esp32:esp32:m5stack_cardputer:USBMode=hwcdc,CDCOnBoot=cdc,FlashSize=8M,PartitionScheme=default_8MB --output-dir build .
+# 注意：arduino-cli 要求資料夾名稱與主 .ino 同名 (cardputer_LiveArranger)
+# 若直接 clone 本倉庫 (Cardputer_Live_Arranger)，請先複製至同名資料夾或於 CI 自動編譯
+arduino-cli compile --fqbn esp32:esp32:m5stack_cardputer:USBMode=hwcdc,CDCOnBoot=cdc,FlashSize=8M,PartitionScheme=default_8MB --output-dir build cardputer_LiveArranger
 ```
+
+- **GitHub Actions 自動編譯與發版**：每次推送至 `main` 或建立 PR 時，[build-firmware.yml](.github/workflows/build-firmware.yml) 會自動編譯並上傳 `.bin` Artifact；推送版本標籤（例如 `git tag v1.5.3 && git push --tags`）即自動建立 **GitHub Release** 與可燒錄檔案。
+  *__GitHub Actions CI/CD__: every push to `main` or PR automatically builds and uploads `.bin` artifacts via [build-firmware.yml](.github/workflows/build-firmware.yml); pushing a version tag (e.g. `v1.5.3`) automatically publishes a **GitHub Release** with both `.bin` binaries.*
 
 ---
 
