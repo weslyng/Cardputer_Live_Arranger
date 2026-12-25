@@ -1,5 +1,5 @@
-# Cardputer Live Arranger v1.5.3 (初代 Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
-# Cardputer Live Arranger v1.5.3 (Original Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
+# Cardputer Live Arranger v1.6.0 (初代 Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
+# Cardputer Live Arranger v1.6.0 (Original Cardputer 1.0 + SAM2695 + MicroFreak + SMK-37 Pro)
 
 專為 **初代 M5Stack Cardputer (v1.0 / v1.1)** 設計的獨立 Live 伴奏工作站，採用 **Yamaha Genos2 段落狀態機＋FreeRTOS 高優先排程引擎**，無需電腦即可透過 **M5Stack Unit MIDI (U187 / SAM2695)** 同時驅動多軌伴奏音源與 **Arturia MicroFreak**，並透過 **BLE-MIDI（預設）或 USB-MIDI Host** 連接原廠韌體的 **M-VAVE SMK-37 Pro** 進行現場演奏。
 *A standalone live accompaniment workstation designed for the **original M5Stack Cardputer (v1.0 / v1.1)**. It uses a **Yamaha Genos2-style section state machine + high-priority FreeRTOS scheduling engine** to drive multi-track backing sounds via the **M5Stack Unit MIDI (U187 / SAM2695)** and the **Arturia MicroFreak** at the same time — no computer needed — and connects to an **M-VAVE SMK-37 Pro** (stock firmware) over **BLE-MIDI (default) or USB-MIDI Host** for live performance.*
@@ -9,6 +9,23 @@
 > - **M5Launcher（MicroSD 載入 / App-only）**：[Cardputer_LiveArranger.bin](https://github.com/weslyng/Cardputer_Live_Arranger/releases/latest/download/Cardputer_LiveArranger.bin)
 > - **USB 完整刷機（`0x0` / M5Burner / ESP Web Tools）**：[Cardputer_LiveArranger_merged.bin](https://github.com/weslyng/Cardputer_Live_Arranger/releases/latest/download/Cardputer_LiveArranger_merged.bin)
 > - 所有歷史版本請見 [GitHub Releases](https://github.com/weslyng/Cardputer_Live_Arranger/releases)。
+
+### v1.6.0 智慧 MIDI 曲風辨識、彈性段落分析、段落動態編曲與 20 款曲風庫
+### v1.6.0 Smart MIDI Style Detection, Flexible Sectioning, Dynamic Arrangement & 20-Style Library
+- **多維度 MIDI 曲風自動辨識（`Auto Sty: ON/OFF`）**：載入 `.mid` 時零額外記憶體同步掃描 **拍號 (`0xFF 0x58` 如 `6/8`、`3/4`)、Ch 10 鼓組指紋（四拍大鼓 / One-Drop / 三連音 / 鼓框 / Clap）、GM 樂器 Program Change、七和弦比例、小調比例、切分律動與 Bass 密度**，自動從 **20 款曲風**中評分套用最貼合原曲的伴奏，並在底部狀態列顯示原因標籤（如 `PNOBLD (SLOW)`、`SLW68 (6/8)`、`CITYPP (7TH+)`）；`Style Menu` 以 `R` 標註推薦曲風，且可於 `3:SET -> Auto Sty` 隨時開關（預設 `ON`，存 NVS）。
+  *__Multi-feature MIDI style auto-detection (`Auto Sty: ON/OFF`)__: Pass-1 streaming now captures **time signatures (`6/8`, `3/4`), Ch 10 drum fingerprints (four-on-the-floor / one-drop / triplet / rim / clap), GM program families, 7th-chord & minor ratios, syncopation, and bass density** at zero heap cost to score all **20 styles** automatically on load. The status bar displays the matched style + reason (e.g. `PNOBLD (SLOW)`, `SLW68 (6/8)`), `Style Menu` marks the recommended style with `R`, and `3:SET -> Auto Sty` toggles auto-switching (default `ON`, saved to NVS).*
+- **進階 `Verse / Pre-Chorus / Chorus / Outro` 彈性分段**：有 `Melody` 軌時改以 4 小節彈性樂句單元結合音域高峰、伴奏密度與和弦進行換段，精準識別 **4 小節導歌 (`Pre-Ch`) + 8 小節副歌 (`Chorus`)**；無 `Melody` 的 Chordify / 純和弦 `.mid` 亦會自動產出段落 Cue，全面支援轉段預告、`,`/`/` 跳轉與 `S-LP` 段落循環。
+  *__Flexible `Verse / Pre-Chorus / Chorus / Outro` analysis__: melody-bearing MIDI files now slice into flexible 4-bar phrase units using pitch peaks, accompaniment density, and chord progression shifts to detect **4-bar Pre-Choruses + 8-bar Choruses**; melody-free / Chordify `.mid` files now also auto-generate `cues[]` for section previews, `,`/`/` jumping, and `S-LP` looping.*
+- **段落驅動四軌動態編曲（Drum / Bass / Pad + `CC 11` 呼吸曲線）**：
+  *__Section-driven 4-track dynamic arrangement (Drum / Bass / Pad + `CC 11` expression breathing)__:*
+  - **Pad 平滑聲部導音＋跨小節連音**：以平均音高錨點折疊最近八度消除換和弦跳音，相同和弦跨小節延音最長 2 小節（190 ticks）不斷裂，並隨 `Intro / Pre-Ch / Chorus / Climax` 調整聲部厚薄。
+    *__Smooth Pad voice-leading + legato sustain__: folds chord tones near a sliding pitch anchor to avoid jarring jumps, sustains repeated chords up to 2 bars (190 ticks) without re-attacking, and scales voicing density across sections.*
+  - **Bass 前尾奏收斂與主副歌力度對比**：歌曲 `Intro` 前半與 `Outro` 自動簡化為乾淨長拍根音；拉開 `Verse A (-8)` → `Pre-Chorus (0)` → `Chorus (+6)` → `Climax (+10)` 力度落差。
+    *__Bass Intro/Outro thinning & Verse→Chorus contrast__: thins to sustained roots during song Intro/Outro and widens dynamic punch from Verse A to Chorus/Climax.*
+  - **鼓組過門與 SAM2695 `CC 11` Expression 曲線**：`Pre-Chorus -> Chorus` 自動打推進過門接 `Crash`、`Chorus -> Verse` 改用輕呼吸過門柔和落地，並僅對伴奏四軌發送 `CC 11`（不覆蓋推桿 `CC 7`、零串音隔離維持不變）。
+    *__Smart drum transitions & `CC 11` breathing__: `Pre-Chorus → Chorus` builds into a beat-1 Crash while `Chorus → Verse` lands softly; gentle `CC 11` expression curves breathe across sections on backing channels only (preserving user `CC 7` faders and MicroFreak isolation).*
+- **曲風庫擴充至 20 款（Flash `constexpr`，0 byte SRAM 增量）**：新增 **`15. PIANO BALLAD`**、**`16. ACOUSTIC POP`**、**`17. NEO-SOUL`**、**`18. SLOW ROCK 6/8`**、**`19. J-POP DRIVE`** 與 **`20. POP ROCK`**。
+  *__Expanded to 20 styles (Flash `constexpr`, 0 bytes SRAM added)__: adds **`15. PIANO BALLAD`**, **`16. ACOUSTIC POP`**, **`17. NEO-SOUL`**, **`18. SLOW ROCK 6/8`**, **`19. J-POP DRIVE`**, and **`20. POP ROCK`**.*
 
 ### v1.5.3 DSP 音質修復、零漂移對拍、斜線和弦 Bass 與 GitHub Actions 自動編譯
 ### v1.5.3 Practice Synth DSP Fixes, Drift-Free Sync, Slash-Chord Bass & CI Auto-Build
@@ -111,8 +128,8 @@
 
 ---
 
-## 2. Yamaha Genos2 自動伴奏系統與 14 種曲風
-## 2. Yamaha Genos2-Style Auto Accompaniment & 14 Styles
+## 2. Yamaha Genos2 自動伴奏系統與 20 種曲風
+## 2. Yamaha Genos2-Style Auto Accompaniment & 20 Styles
 
 - **無截斷 Chordify MIDI 伴奏引擎與和弦拍數提詞**：
   *__Untruncated Chordify MIDI engine & chord beat prompter__:*
@@ -133,8 +150,8 @@
     *To start with an intro, press **`I`** or hit **SMK-37 Pro Pad 9 (`C1`)**: a 4-bar in-key intro builds up track by track, then a big fill in bar 4 leads seamlessly into `Bar 001`!*
 - **`Main A / B / C / D` 四級張力演化＋`Auto Fill-In`**：
   *__`Main A / B / C / D` four energy levels + `Auto Fill-In`__:*
-  - `Main A` (靜態留白主歌) → `Main B` (律動建立) → `Main C` (副歌展開) → `Main D` (緊湊高潮變奏)。
-    *`Main A` (sparse verse) → `Main B` (groove builds) → `Main C` (chorus opens up) → `Main D` (intense climax variation).*
+  - `Main A` (靜態留白主歌) → `Main B` (導歌／律動建立) → `Main C` (副歌展開) → `Main D` (緊湊高潮變奏)。
+    *`Main A` (sparse verse) → `Main B` (pre-chorus / groove build) → `Main C` (chorus opens up) → `Main D` (intense climax variation).*
   - 跨段切換時於小節後半自動插入匹配張力的鼓組過門並於下一小節第 1 拍補 `Crash`；對同一段落再按／再敲一次即立即觸發過門加花。
     *Switching sections inserts an energy-matched drum fill in the second half of the bar plus a `Crash` on beat 1 of the next bar; pressing/hitting the same section again triggers a fill immediately.*
   - 預設開啟 **`AUTO` 四級曲式追蹤**（自動依 `.mid` 能量曲線切換 `A–D`）；手動按 `5–8` 或 Pad 1–4 接管後，按 `9` 可隨時交回 `AUTO`。
@@ -148,17 +165,20 @@
   - 自動接 `IVmaj7 -> V7 -> I` 收尾並同步放慢 `MIDI Clock`，延音衰減後自動發送 `MIDI Stop (0xFC)` 停機。
     *Plays `IVmaj7 -> V7 -> I` while slowing the `MIDI Clock`, then sends `MIDI Stop (0xFC)` after the release decays.*
 
-### 14 種內建風格清單（按 `S` 開啟 `Style Menu`，預設 `01. CITY POP`）
-### 14 Built-in Styles (press `S` for the `Style Menu`; default `01. CITY POP`)
+### 20 種內建風格清單（按 `S` 開啟 `Style Menu`，精選 6 款／按 `A` 展開全部 20 款）
+### 20 Built-in Styles (press `S` for `Style Menu`; 6 quick picks, press `A` for all 20)
 | 編號 No. | 風格名稱 Style | 音樂與鼓組特色 Character | 編號 No. | 風格名稱 Style | 音樂與鼓組特色 Character |
 | :---: | :--- | :--- | :---: | :--- | :--- |
-| `01` | **CITY POP** *(預設 default)* | 80s 都會 16 分搖擺＋Slap Bass＋DX EP＋Tambourine<br>*80s urban 16th swing + slap bass + DX EP + tambourine* | `08` | **REGGAE** | `A/B` 經典 One-Drop (`C/D` Steppers)＋Skank Chop<br>*Classic one-drop on `A/B` (steppers on `C/D`) + skank chops* |
-| `02` | **8-BEAT POP** | 現代 8 分流行＋鋼琴／琶音遞進<br>*Modern 8-beat pop + piano / arpeggio build* | `09` | **COUNTRY** | `A` Boom-Chick (`B–D` Train Beat 小鼓刷奏)<br>*Boom-chick on `A` (train-beat snare on `B–D`)* |
-| `03` | **16-BEAT BALLAD** | R&B 抒情慢歌＋16 分 Shaker＋Fretless Bass<br>*R&B ballad + 16th shaker + fretless bass* | `10` | **JAZZ SWING** | 8T 三連音 Spang-a-lang Ride＋Walking Bass<br>*Triplet spang-a-lang ride + walking bass* |
-| `04` | **ARENA ROCK** | 強勁 Power Kit＋Picked Bass＋Rock Organ<br>*Big power kit + picked bass + rock organ* | `11` | **BLUES SHUFFLE** | 8T 藍調三連音 Shuffle＋行走藍調音階 Bass<br>*Triplet blues shuffle + walking blues-scale bass* |
-| `05` | **NU-DISCO** | 四四拍反拍開鈸＋八度跳躍 Funky Bass<br>*Four-on-the-floor, off-beat open hats + octave funky bass* | `12` | **SYNTHWAVE** | TR-808 鼓組＋16 分滾動 Synth Bass＋84 合成器浪潮<br>*TR-808 kit + rolling 16th synth bass + '84 synth vibe* |
-| `06` | **FUNK 16** | Ghost-note 碎拍小鼓＋Clav/Rhodes 切分<br>*Ghost-note snare + syncopated clav/Rhodes* | `13` | **TECHNO 909** | 909 四四拍推進＋16 分漸強 Snare Build-up Roll<br>*909 four-on-the-floor + 16th snare build-up roll* |
-| `07` | **BOSSA NOVA** | Bossa Clave 鼓框＋16 分 Shaker＋Nylon Gtr<br>*Bossa clave rim + 16th shaker + nylon guitar* | `14` | **DRUM & BASS** | Two-Step / Amen Breakbeat 碎拍＋Reese/Rolling Bass<br>*Two-step / Amen breakbeat + Reese / rolling bass* |
+| `01` | **CITY POP** | 80s 都會 16 分搖擺＋Slap Bass＋DX EP＋Tambourine<br>*80s urban 16th swing + slap bass + DX EP + tambourine* | `11` | **BLUES SHUFFLE** | 8T 藍調三連音 Shuffle＋行走藍調音階 Bass<br>*Triplet blues shuffle + walking blues-scale bass* |
+| `02` | **8-BEAT POP** | 現代 8 分流行＋鋼琴／琶音遞進<br>*Modern 8-beat pop + piano / arpeggio build* | `12` | **SYNTHWAVE** | TR-808 鼓組＋16 分滾動 Synth Bass＋84 合成器浪潮<br>*TR-808 kit + rolling 16th synth bass + '84 synth vibe* |
+| `03` | **16-BEAT BALLAD** | R&B 抒情慢歌＋16 分 Shaker＋Fretless Bass<br>*R&B ballad + 16th shaker + fretless bass* | `13` | **TECHNO 909** | 909 四四拍推進＋16 分漸強 Snare Build-up Roll<br>*909 four-on-the-floor + 16th snare build-up roll* |
+| `04` | **ARENA ROCK** | 強勁 Power Kit＋Picked Bass＋Rock Organ<br>*Big power kit + picked bass + rock organ* | `14` | **DRUM & BASS** | Two-Step / Amen Breakbeat 碎拍＋Reese/Rolling Bass<br>*Two-step / Amen breakbeat + Reese / rolling bass* |
+| `05` | **NU-DISCO** | 四四拍反拍開鈸＋八度跳躍 Funky Bass<br>*Four-on-the-floor, off-beat open hats + octave funky bass* | `15` | **PIANO BALLAD** *(新)* | 抒情鋼琴慢歌＋Fretless Bass＋副歌弦樂展開<br>*Expressive piano ballad + fretless bass + lush strings* |
+| `06` | **FUNK 16** | Ghost-note 碎拍小鼓＋Clav/Rhodes 切分<br>*Ghost-note snare + syncopated clav/Rhodes* | `16` | **ACOUSTIC POP** *(新)* | 鋼弦木吉他刷弦＋Cajon 風格節奏＋溫暖 Pad<br>*Steel acoustic strum + cajon-style groove + warm pad* |
+| `07` | **BOSSA NOVA** | Bossa Clave 鼓框＋16 分 Shaker＋Nylon Gtr<br>*Bossa clave rim + 16th shaker + nylon guitar* | `17` | **NEO-SOUL** *(新)* | 16 分搖擺現代 R&B / Lo-Fi＋Rhodes EP＋切分 Clap<br>*16th-swing modern R&B / Lo-Fi + Rhodes EP + clap pocket* |
+| `08` | **REGGAE** | `A/B` 經典 One-Drop (`C/D` Steppers)＋Skank Chop<br>*Classic one-drop on `A/B` (steppers on `C/D`) + skank chops* | `18` | **SLOW ROCK 6/8** *(新)* | 經典 6/8 三連音抒情慢搖滾＋鋼琴與弦樂襯底<br>*Classic 6/8 triplet slow rock + piano & strings* |
+| `09` | **COUNTRY** | `A` Boom-Chick (`B–D` Train Beat 小鼓刷奏)<br>*Boom-chick on `A` (train-beat snare on `B–D`)* | `19` | **J-POP DRIVE** *(新)* | 日系／動漫疾走流行＋亮鋼琴＋8 分推進 Bass＋鈴鼓<br>*Up-tempo J-Pop/anime drive + bright piano + 8th bass* |
+| `10` | **JAZZ SWING** | 8T 三連音 Spang-a-lang Ride＋Walking Bass<br>*Triplet spang-a-lang ride + walking bass* | `20` | **POP ROCK** *(新)* | 現代樂團流行搖滾＋清音電吉他＋主歌 Hat / 副歌 Ride<br>*Modern band pop rock + clean guitar + verse hat / chorus ride* |
 
 ---
 
@@ -206,7 +226,7 @@
 | **`F`** | `1:LIVE` | 手動預約本小節過門 (`FILL-IN`)<br>*Queue a fill for this bar (`FILL-IN`)* |
 | **`P`** / **機頂 `G0`** / **top `G0`** | `LIVE/FILE` / 全域 Global | **一鍵開啟／關閉內置喇叭練習模式**（頂部亮黃顯示 `SPK`；開機預設關閉）<br>*__Toggle built-in speaker practice mode__ (yellow `SPK` badge; off at boot)* |
 | **`Fn + P`** | 全域 Global | 循環切換內置喇叭練習音量（`40% / 65% / 85% / 100%`）<br>*Cycle practice speaker volume (`40% / 65% / 85% / 100%`)* |
-| **`S`** | `1:LIVE` | 開啟 **Style Menu**（`;`/`.` 選擇，`A` 切換精選 6 款／全部 14 款，`Enter` 套用）<br>*Open __Style Menu__ (`;`/`.` select, `A` toggles 6 core / all 14, `Enter` apply)* |
+| **`S`** | `1:LIVE` | 開啟 **Style Menu**（`;`/`.` 選擇，`A` 切換精選 6 款／全部 20 款，`R` 標記推薦曲風，`Enter` 套用）<br>*Open __Style Menu__ (`;`/`.` select, `A` toggles 6 quick / all 20, `R` marks recommended, `Enter` apply)* |
 | **`G`** | `1:LIVE` | 一鍵開關 **Ch 4 導唱旋律軌** (`G:MEL` / 同 `Fn + 5`)<br>*Toggle __Ch 4 guide melody__ (`G:MEL` / same as `Fn + 5`)* |
 | **`V`** | `1:LIVE` | 切換 **原曲 Bass+Chord＋曲風鼓組** ↔ **全曲風生成**<br>*Toggle __original Bass+Chord + style drums__ ↔ __fully generated style__* |
 | `D` / `M` | `1:LIVE` | 切換 Keys 模式 (`AUTO / 1/16 / 1/8 / 1/4 / COMP`) / 琶音方向<br>*Keys mode (`AUTO / 1/16 / 1/8 / 1/4 / COMP`) / arpeggio direction* |
@@ -215,7 +235,7 @@
 | `C` / `H` / `O` | 全域 Global | BLE 重掃 / 切換 USB-MIDI Host / 旋轉螢幕 180°<br>*BLE rescan / toggle USB-MIDI Host / rotate screen 180°* |
 | `Del` / `Fn+Esc` | `1:LIVE` | MIDI Panic 緊急全消音<br>*MIDI Panic (all notes off)* |
 | `;` / `.`、`Enter`、`R` | `2:FILE` | 選歌捲動、載入曲目、重新掃描 SD 卡<br>*Scroll songs, load song, rescan SD card* |
-| `;` / `.`、`,` / `/`、`P` | `3:SET` | 調整設定（含 `Pract Spk`、`Fader CC`、`Pad Ctrl`）；按 `P` 發送測試音<br>*Adjust settings (incl. `Pract Spk`, `Fader CC`, `Pad Ctrl`); `P` sends a test tone* |
+| `;` / `.`、`,` / `/`、`P` | `3:SET` | 調整設定（含 `Auto Sty`、`Pract Spk`、`Fader CC`、`Pad Ctrl`）；按 `P` 發送測試音<br>*Adjust settings (incl. `Auto Sty`, `Pract Spk`, `Fader CC`, `Pad Ctrl`); `P` sends a test tone* |
 
 ---
 
